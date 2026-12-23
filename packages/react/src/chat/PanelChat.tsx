@@ -229,8 +229,15 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
           payload.navigationBreadcrumb = sdk.navigation.getBreadcrumb();
         }
         if (componentHint) payload.componentHint = componentHint;
-        await sdk.client.submit(submissionEnhancer ? submissionEnhancer(payload) : payload);
-        sdk.conversation.markQueued(submissionId, draft);
+        try {
+          await sdk.client.submit(submissionEnhancer ? submissionEnhancer(payload) : payload);
+          sdk.conversation.markQueued(submissionId, draft);
+        } catch (error) {
+          // Only a 4xx says that it was refused. After anything else it may have been accepted.
+          const { status = 0 } = error as { status?: number };
+          if (status < 400 || status >= 500) sdk.conversation.markQueued(submissionId, draft);
+          throw error;
+        }
       }
 
       // Accepted: from here on it is processed even if the user opens another conversation.

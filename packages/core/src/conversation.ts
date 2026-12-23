@@ -106,12 +106,12 @@ export class ConversationEngine {
     return () => void this.submitting.delete(submissionId);
   }
 
-  /** The backend accepted this draft. */
+  /** The backend accepted this draft, or may have: its answer was lost. */
   markQueued(submissionId: string, draft: IssueDraft): void {
     this.queuedDrafts.set(submissionId, draft);
   }
 
-  /** The backend already accepted exactly this draft, so it only has to be processed. */
+  /** If the submission is closed, it is this very draft that was accepted, so it only has to be processed. */
   isQueued(submissionId: string, draft: IssueDraft): boolean {
     return this.queuedDrafts.get(submissionId) === draft;
   }

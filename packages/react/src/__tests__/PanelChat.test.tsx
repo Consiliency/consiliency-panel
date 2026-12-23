@@ -198,6 +198,22 @@ describe("submitting an approved draft", () => {
     expect(sdk.client.streamProcess).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ["is picked up again when the answer to submit was lost", undefined, 1],
+    ["is picked up again after a gateway error", 504, 1],
+    ["is not taken for accepted when it was refused", 409, 0],
+  ])("a submission %s", async (_name, status, processed) => {
+    sdk.client.submit.mockRejectedValueOnce(Object.assign(new Error("submit failed"), { status }));
+    const view = await render(<PanelChat modeId="feedback" />);
+    await view.click("Submit issue");
+    expect(errorText(view)).toBe("submit failed");
+
+    sdk.client.patchDraft.mockRejectedValue(Object.assign(new Error("closed"), { status: 409 }));
+    await view.click("Submit issue");
+    expect(sdk.client.streamProcess).toHaveBeenCalledTimes(processed);
+    expect(sdk.client.submit).toHaveBeenCalledOnce();
+  });
+
   it("shows why a revision failed and keeps the request", async () => {
     sdk.client.nextTurn.mockRejectedValue(new Error("nextTurn failed (409)"));
     const view = await render(<PanelChat modeId="feedback" />);

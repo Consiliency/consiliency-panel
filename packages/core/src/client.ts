@@ -177,7 +177,7 @@ export class PanelApiClient {
     }
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`Submit failed (${res.status}): ${text}`);
+      throw Object.assign(new Error(`Submit failed (${res.status}): ${text}`), { status: res.status });
     }
     return res.json() as Promise<{ id: string }>;
   }
