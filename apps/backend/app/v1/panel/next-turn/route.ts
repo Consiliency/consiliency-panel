@@ -14,6 +14,7 @@ import {
   toBamlFacts,
 } from "@/lib/known-facts";
 import { sanitizePageUrl } from "@/lib/page-url";
+import { OPEN_STATUSES, withDraft } from "@/lib/submission-draft";
 import { buildAppContext, checkTopic, scrubSecrets } from "@/lib/agent-guardrails";
 import type {
   ConversationTurn,
@@ -31,8 +32,6 @@ const MAX_TURN_CONTENT = 4000;
 const MAX_TRANSCRIPT_TURNS = 40;
 /** From this many user messages on, the turn is always a draft: no more questions. */
 const DRAFT_AFTER_USER_MESSAGES = 3;
-/** A submission may change only before it is submitted, or after filing it failed. */
-const OPEN_STATUSES = ["drafting", "failed"];
 
 function sanitize(text: string): string {
   return scrubSecrets(
@@ -296,13 +295,12 @@ export async function POST(req: Request): Promise<Response> {
       .eq("id", submissionId)
       .eq("product_key", key.productKey)
       .single();
-    const meta = ((row?.metadata as Record<string, unknown>) ?? {}) as Record<string, unknown>;
     // The status is part of the write: the user may have submitted while the agent was thinking, and
     // what they approved must not be replaced.
     const { data: saved, error } = await supabase
       .from("panel_submissions")
       .update({
-        metadata: { ...meta, draft: toolCall.draft },
+        metadata: withDraft(row?.metadata, toolCall.draft),
         kind: toolCall.draft.kind,
       })
       .eq("id", submissionId)

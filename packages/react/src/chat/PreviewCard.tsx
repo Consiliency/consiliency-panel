@@ -16,7 +16,7 @@ interface EditableProps {
   draft: IssueDraft;
   onDraftChange: (draft: IssueDraft) => void;
   onSubmit: () => Promise<void> | void;
-  onRequestChanges?: (text: string) => void;
+  onRequestChanges?: (text: string) => Promise<void> | void;
   screenshotUrl?: string;
   /** The agent is changing the draft: it cannot be submitted until the new one is shown */
   revising?: boolean;
@@ -87,6 +87,17 @@ function EditableDraft({
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const requestChanges = async () => {
+    if (!onRequestChanges || !reviseText.trim()) return;
+    setError(null);
+    try {
+      await onRequestChanges(reviseText.trim());
+      setReviseText("");
+    } catch (err) {
+      setError((err as Error)?.message ?? "Failed to revise the draft");
     }
   };
 
@@ -199,10 +210,7 @@ function EditableDraft({
             disabled={busy}
             onChange={(e) => setReviseText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && reviseText.trim()) {
-                onRequestChanges(reviseText.trim());
-                setReviseText("");
-              }
+              if (e.key === "Enter") void requestChanges();
             }}
           />
         </div>

@@ -422,6 +422,8 @@ export interface SubmissionPayload {
   /** Agentic flow: submission row exists; apply stored draft and process it */
   submissionId?: string;
   useDraft?: boolean;
+  /** Agentic flow: the version PATCH /draft returned for the approved draft. 409 if it is not current. */
+  draftVersion?: string;
   /** Agentic flow: overrides a prior 422 from IsReadyToSubmit */
   confirmBypass?: boolean;
   /** Agentic flow: which model the user selected for the intake */

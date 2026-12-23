@@ -1,6 +1,7 @@
 import { unauthorized, validateApiKey } from "@/lib/auth";
 import { getServiceSupabase } from "@/lib/supabase";
 import { corsPreflight, withCors } from "@/lib/cors";
+import { getDraftVersion, OPEN_STATUSES, withDraft } from "@/lib/submission-draft";
 import type { IssueDraft, IssueKind, IssueSeverity } from "@consiliency/panel-types";
 
 export async function OPTIONS(req: Request) { return corsPreflight(req); }
@@ -58,23 +59,27 @@ export async function PATCH(
   }
 
   const draft = body.draft as IssueDraft & { severity: IssueSeverity; kind: IssueKind };
-  const meta = ((row.metadata as Record<string, unknown>) ?? {}) as Record<string, unknown>;
+  const metadata = withDraft(row.metadata, draft);
 
   // The client submits only after this succeeds: a lost write would file the previous draft.
   const { data: saved, error } = await supabase
     .from("panel_submissions")
     .update({
-      metadata: { ...meta, draft },
+      metadata,
       kind: draft.kind,
     })
     .eq("id", id)
+    .in("status", OPEN_STATUSES)
     .select("id")
     .maybeSingle();
 
-  if (error || !saved) {
+  if (!error && !saved) {
+    return withCors(Response.json({ error: "This submission can no longer be changed" }, { status: 409 }), req);
+  }
+  if (error) {
     console.error("[draft] update failed:", error);
     return withCors(Response.json({ error: "Failed to save the draft" }, { status: 500 }), req);
   }
 
-  return withCors(Response.json({ ok: true }), req);
+  return withCors(Response.json({ ok: true, version: getDraftVersion(metadata) }), req);
 }

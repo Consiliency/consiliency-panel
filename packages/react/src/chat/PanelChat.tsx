@@ -41,13 +41,25 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const started = useRef(false);
-  const submitInflightRef = useRef(false);
 
   const syncFromSdk = () => {
     setTurns([...sdk.conversation.state.turns]);
     setDraft(sdk.conversation.state.draft ?? null);
     setPhase(sdk.conversation.state.phase);
     setClarifyOptions(sdk.conversation.state.clarifyOptions);
+    // Filed while this component was not there to see it.
+    const { phase: currentPhase, issueUrl, issueNumber } = sdk.conversation.state;
+    if (currentPhase === "submitted") setCompleted({ issueUrl: issueUrl ?? "", issueNumber });
+  };
+
+  /** A draft is either revised or submitted, never both at once. */
+  const assertIdle = () => {
+    if (sdk.conversation.isSubmitting()) {
+      throw new Error("This draft is already being submitted.");
+    }
+    if (sdk.conversation.isTurnPending()) {
+      throw new Error("The agent is still revising this draft. Try again when it is done.");
+    }
   };
 
   useEffect(() => {
@@ -103,8 +115,7 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
   }, [turns, preview, draft]);
 
   const sendUserText = async (text: string) => {
-    // A revision during a submission could replace the draft that is being filed.
-    if (!text.trim() || isLoading || submitInflightRef.current) return;
+    if (!text.trim() || isLoading) return;
     setIsLoading(true);
     try {
       sdk.conversation.setMetadata(sdk.metadata.collect());
@@ -162,17 +173,22 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
   };
 
   const submitAgenticDraft = async (confirmBypass = false) => {
-    if (submitInflightRef.current) return;
+    // The guards ask the conversation, because this component is remounted when the panel is reopened
+    // and does not know what the closed one started.
+    const { submissionId, phase: currentPhase } = sdk.conversation.state;
     if (!draft) return;
-    // Asked of the conversation, because a reopened panel does not know what the closed one started.
-    if (sdk.conversation.isTurnPending()) {
-      throw new Error("The agent is still revising this draft. Try again when it is done.");
+    if (currentPhase === "submitted") {
+      syncFromSdk();
+      return;
     }
+    if (!submissionId) throw new Error("This draft was not saved. Send another message first.");
+    assertIdle();
     if (sdk.conversation.state.draft !== draft) {
       syncFromSdk();
       throw new Error("The agent has revised this draft. Check it, then submit again.");
     }
-    submitInflightRef.current = true;
+    const { generation } = sdk.conversation;
+    const endSubmission = sdk.conversation.beginSubmission(submissionId);
     setSubmitError(null);
     try {
       const metadata = sdk.metadata.collect();
@@ -180,33 +196,51 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
 
       // The backend files the stored draft, so what the user sees must be stored before submitting.
       // If that fails, so does the submission: the card shows the error and keeps the edits.
-      await sdk.conversation.patchDraft(draft);
-
-      const payload: SubmissionPayload = {
-        transcript: sdk.conversation.state.turns.filter((t) => t.content !== "__preview__" && t.content !== "__draft__"),
-        metadata,
-        screenshotUrl: sdk.conversation.state.screenshotUrl,
-        attachmentUrls: sdk.conversation.state.attachmentUrls,
-        consoleErrors: sdk.metadata.collectConsoleErrors(),
-        consoleWarnings: sdk.metadata.collectConsoleWarnings(),
-        repo: sdk.config.repo,
-        submissionId: sdk.conversation.state.submissionId,
-        useDraft: true,
-        confirmBypass,
-        selectedModelId: sdk.conversation.state.selectedModelId,
-      };
-      if (sdk.config.navigationTracking) {
-        payload.navigationBreadcrumb = sdk.navigation.getBreadcrumb();
+      let draftVersion: string | undefined;
+      let queued = false;
+      try {
+        draftVersion = await sdk.conversation.patchDraft(draft);
+      } catch (error) {
+        // An earlier try was accepted, but its answer or its progress was lost. Pick that one up again.
+        queued = (error as { status?: number }).status === 409 && sdk.conversation.isQueued(submissionId, draft);
+        if (!queued) throw error;
       }
-      if (componentHint) payload.componentHint = componentHint;
-      const finalPayload = submissionEnhancer ? submissionEnhancer(payload) : payload;
 
-      const { id } = await sdk.client.submit(finalPayload);
+      if (!queued) {
+        if (generation !== sdk.conversation.generation) {
+          // Everything below reads the open conversation, which is not the one the user submitted.
+          throw new Error("Another conversation was opened, so this draft was not submitted.");
+        }
+        const payload: SubmissionPayload = {
+          transcript: sdk.conversation.state.turns.filter((t) => t.content !== "__preview__" && t.content !== "__draft__"),
+          metadata,
+          screenshotUrl: sdk.conversation.state.screenshotUrl,
+          attachmentUrls: sdk.conversation.state.attachmentUrls,
+          consoleErrors: sdk.metadata.collectConsoleErrors(),
+          consoleWarnings: sdk.metadata.collectConsoleWarnings(),
+          repo: sdk.config.repo,
+          submissionId,
+          useDraft: true,
+          draftVersion,
+          confirmBypass,
+          selectedModelId: sdk.conversation.state.selectedModelId,
+        };
+        if (sdk.config.navigationTracking) {
+          payload.navigationBreadcrumb = sdk.navigation.getBreadcrumb();
+        }
+        if (componentHint) payload.componentHint = componentHint;
+        await sdk.client.submit(submissionEnhancer ? submissionEnhancer(payload) : payload);
+        sdk.conversation.markQueued(submissionId, draft);
+      }
+
+      // Accepted: from here on it is processed even if the user opens another conversation.
       let pipelineError: string | null = null;
-      await sdk.client.streamProcess(id, (event: ProcessEvent) => {
+      await sdk.client.streamProcess(submissionId, (event: ProcessEvent) => {
         if (event.type === "completed") {
-          sdk.conversation.markSubmitted(event.issueUrl, event.issueNumber);
-          setCompleted({ issueUrl: event.issueUrl ?? "", issueNumber: event.issueNumber });
+          sdk.conversation.markSubmitted(event.issueUrl, event.issueNumber, submissionId);
+          if (sdk.conversation.state.submissionId === submissionId) {
+            setCompleted({ issueUrl: event.issueUrl ?? "", issueNumber: event.issueNumber });
+          }
         } else if (event.type === "error") {
           pipelineError = event.message ?? "Pipeline failed";
         }
@@ -215,11 +249,12 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
         throw new Error(pipelineError);
       }
     } finally {
-      submitInflightRef.current = false;
+      endSubmission();
     }
   };
 
   const requestDraftChanges = async (text: string) => {
+    assertIdle();
     await sendUserText(text);
   };
 

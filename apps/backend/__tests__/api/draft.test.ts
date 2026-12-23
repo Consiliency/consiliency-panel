@@ -8,29 +8,18 @@ vi.mock("../../lib/supabase", () => ({ getServiceSupabase: vi.fn() }));
 
 import { PATCH } from "../../app/v1/panel/draft/[id]/route";
 import * as supabaseLib from "../../lib/supabase";
+import { makeSubmissionRow } from "../helpers/submission-row";
 
 const DRAFT = { title: "Edited", body: "By the user", severity: "high", kind: "bug" };
 
-async function patch(updateResult: { data: unknown; error: unknown }) {
-  const update = vi.fn();
-  vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue({
-    from: () => ({
-      select: () => ({
-        eq: () => ({ single: async () => ({ data: { metadata: { url: "u" }, product_key: "test" }, error: null }) }),
-      }),
-      update: (values: unknown) => {
-        update(values);
-        // Like supabase-js: awaiting the filter and awaiting its select() give the same error.
-        const result = Promise.resolve(updateResult);
-        return { eq: () => Object.assign(result, { select: () => ({ maybeSingle: () => result }) }) };
-      },
-    }),
-  } as never);
+async function patch(status?: string, updateError?: unknown) {
+  const mock = makeSubmissionRow({ url: "u", draft_version: "v0" }, status, updateError);
+  vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue(mock.supabase);
   const res = await PATCH(
     new Request("https://panel.example/v1/panel/draft/sub-1", { method: "PATCH", body: JSON.stringify({ draft: DRAFT }) }),
     { params: Promise.resolve({ id: "sub-1" }) },
   );
-  return { res, update };
+  return { res, ...mock };
 }
 
 describe("PATCH /v1/panel/draft/[id]", () => {
@@ -38,14 +27,21 @@ describe("PATCH /v1/panel/draft/[id]", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
-  it("stores the draft", async () => {
-    const { res, update } = await patch({ data: { id: "sub-1" }, error: null });
+  it.each(["drafting", "failed"])("stores the draft under a new version while %s", async (status) => {
+    const { res, row } = await patch(status);
     expect(res.status).toBe(200);
-    expect(update).toHaveBeenCalledWith({ metadata: { url: "u", draft: DRAFT }, kind: "bug" });
+    const { version } = (await res.json()) as { version: string };
+    expect(version).not.toBe("v0");
+    expect(row).toMatchObject({ metadata: { url: "u", draft: DRAFT, draft_version: version }, kind: "bug" });
   });
 
-  it("fails when the database refuses the write, or no row took it", async () => {
-    expect((await patch({ data: null, error: { message: "timeout" } })).res.status).toBe(500);
-    expect((await patch({ data: null, error: null })).res.status).toBe(500);
+  it.each(["pending", "processing", "completed"])("does not change a draft that is %s", async (status) => {
+    const { res, update } = await patch(status);
+    expect(res.status).toBe(409);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("fails when the database refuses the write", async () => {
+    expect((await patch("drafting", { message: "timeout" })).res.status).toBe(500);
   });
 });

@@ -17,6 +17,8 @@ vi.mock("../../lib/supabase", () => ({
   getServiceSupabase: vi.fn(),
 }));
 
+vi.mock("baml_client", () => ({ b: { IsReadyToSubmit: vi.fn() } }));
+
 // Mock next/server's after() so it's a no-op in tests
 vi.mock("next/server", () => ({
   after: vi.fn((fn: () => Promise<void>) => {
@@ -28,6 +30,8 @@ vi.mock("next/server", () => ({
 import * as auth from "../../lib/auth";
 import * as supabaseLib from "../../lib/supabase";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { b } from "baml_client";
+import { makeSubmissionRow } from "../helpers/submission-row";
 
 const mockValidateApiKey = vi.mocked(auth.validateApiKey);
 
@@ -111,46 +115,96 @@ describe("POST /v1/panel/submit", () => {
 });
 
 describe("POST /v1/panel/submit with an approved draft", () => {
-  const DRAFT_PAYLOAD = { ...VALID_PAYLOAD, submissionId: "sub-1", useDraft: true, confirmBypass: true };
+  const APPROVED = { title: "T", body: "B", severity: "low", kind: "bug" };
+  const METADATA = { draft: APPROVED, draft_version: "v1" };
 
-  async function submitDraft(payload: Partial<SubmissionPayload>, updateError: unknown = null) {
+  function store(metadata: Record<string, unknown> = METADATA, status?: string, updateError?: unknown) {
     mockValidateApiKey.mockResolvedValue({ productKey: "test", maxTier: "guest" } as never);
-    const update = vi.fn();
-    vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue({
-      from: () => ({
-        select: () => ({
-          eq: () => ({
-            single: async () => ({
-              data: { id: "sub-1", product_key: "test", tier: "guest", metadata: { draft: { title: "T", body: "B" } } },
-            }),
-          }),
-        }),
-        update: (values: unknown) => {
-          update(values);
-          const result = Promise.resolve({ data: updateError ? null : { id: "sub-1" }, error: updateError });
-          return { eq: () => Object.assign(result, { select: () => ({ maybeSingle: () => result }) }) };
-        },
-      }),
-    } as never);
-    const res = await POST(makeRequest({ ...DRAFT_PAYLOAD, ...payload }));
-    return { res, stored: update.mock.calls[0][0] as Record<string, unknown> };
+    const mock = makeSubmissionRow(metadata, status, updateError);
+    vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue(mock.supabase);
+    return mock;
   }
+  const submit = (payload: Partial<SubmissionPayload> = {}) => POST(makeRequest({
+    ...VALID_PAYLOAD, submissionId: "sub-1", useDraft: true, confirmBypass: true, draftVersion: "v1", ...payload,
+  }));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
 
   it("replaces the stored attachments, so a capture removed after the last turn is gone", async () => {
-    const { res, stored } = await submitDraft({ attachmentUrls: [] });
-    expect(res.status).toBe(202);
-    expect(stored).toMatchObject({ status: "pending", attachment_urls: [], screenshot_url: null });
+    const { row } = store();
+    expect((await submit({ attachmentUrls: [] })).status).toBe(202);
+    expect(row).toMatchObject({ status: "pending", attachment_urls: [], screenshot_url: null });
 
     const file = { url: "https://s/f.pdf", type: "file" as const, name: "f.pdf" };
-    expect((await submitDraft({ attachmentUrls: [file] })).stored.attachment_urls).toEqual([file]);
+    const second = store();
+    await submit({ attachmentUrls: [file] });
+    expect(second.row.attachment_urls).toEqual([file]);
   });
 
   it("leaves the stored attachments alone when the client sends no list", async () => {
-    expect((await submitDraft({})).stored).not.toHaveProperty("attachment_urls");
+    const { row } = store();
+    expect((await submit()).status).toBe(202);
+    expect(row).not.toHaveProperty("attachment_urls");
   });
 
   it("fails when the row could not be updated", async () => {
     vi.spyOn(console, "error").mockImplementationOnce(() => {});
-    expect((await submitDraft({ attachmentUrls: [] }, { message: "timeout" })).res.status).toBe(500);
+    store(METADATA, "drafting", { message: "timeout" });
+    expect((await submit()).status).toBe(500);
+  });
+
+  it("refuses a draft other than the approved one, before asking a model", async () => {
+    const { row } = store({ draft: { ...APPROVED, title: "Agent's" }, draft_version: "v2" });
+    expect((await submit({ confirmBypass: false })).status).toBe(409);
+    expect(row.status).toBe("drafting");
+    expect(b.IsReadyToSubmit).not.toHaveBeenCalled();
+  });
+
+  // The second case is a panel built before draft versions, on a row stored before them.
+  it.each([
+    ["v1", METADATA],
+    [undefined, METADATA],
+    [undefined, { draft: APPROVED }],
+  ])("refuses a draft that was replaced during the readiness check (sent: %s)", async (draftVersion, metadata) => {
+    const { row } = store(metadata);
+    vi.mocked(b.IsReadyToSubmit).mockImplementation((async () => {
+      row.metadata = { draft: { ...APPROVED, title: "Agent's" }, draft_version: "v2" };
+      return { ready: true };
+    }) as never);
+    expect((await submit({ confirmBypass: false, draftVersion })).status).toBe(409);
+    expect(row.status).toBe("drafting");
+  });
+
+  it("queues a draft from a panel that sends no version", async () => {
+    for (const metadata of [METADATA, { draft: APPROVED }]) {
+      const { row } = store(metadata);
+      expect((await submit({ draftVersion: undefined })).status).toBe(202);
+      expect(row.status).toBe("pending");
+    }
+  });
+
+  it.each(["pending", "processing", "completed"])("does not queue a submission again that is %s", async (status) => {
+    const { row } = store(METADATA, status);
+    expect((await submit({ confirmBypass: false })).status).toBe(409);
+    expect(row.status).toBe(status);
+    expect(b.IsReadyToSubmit).not.toHaveBeenCalled();
+  });
+
+  it("queues once when two panels submit at the same time", async () => {
+    const { row } = store();
+    vi.mocked(b.IsReadyToSubmit).mockImplementation((async () => {
+      row.status = "processing";
+      return { ready: true };
+    }) as never);
+    expect((await submit({ confirmBypass: false })).status).toBe(409);
+    expect(row.status).toBe("processing");
+  });
+
+  it("can be submitted again after filing failed", async () => {
+    const { row } = store(METADATA, "failed");
+    expect((await submit()).status).toBe(202);
+    expect(row.status).toBe("pending");
   });
 });

@@ -39,7 +39,7 @@ describe("submitting an approved draft", () => {
     await view.click("Submit issue");
     expect(sdk.client.patchDraft).toHaveBeenLastCalledWith("sub-1", EDITED);
     expect(sdk.client.submit).toHaveBeenCalledOnce();
-    expect(sdk.client.submit.mock.calls[0][0]).toMatchObject({ submissionId: "sub-1", useDraft: true, attachmentUrls: [] });
+    expect(sdk.client.submit.mock.calls[0][0]).toMatchObject({ submissionId: "sub-1", useDraft: true, draftVersion: "v1", attachmentUrls: [] });
   });
 
   it("does not submit a draft that has no stored submission to save it to", async () => {
@@ -105,12 +105,104 @@ describe("submitting an approved draft", () => {
   });
 
   it("blocks a revision while the draft is being submitted", async () => {
-    const saved = deferred<void>();
+    const saved = deferred<string>();
     sdk.client.patchDraft.mockReturnValueOnce(saved.promise);
     const view = await render(<PanelChat modeId="feedback" />);
     await view.click("Submit issue");
     expect(reviseInput(view).disabled).toBe(true);
-    await act(async () => saved.resolve());
+    await act(async () => saved.resolve("v1"));
     expect(sdk.client.submit).toHaveBeenCalledOnce();
+  });
+
+  const FILED = { type: "completed", message: "", issueUrl: "https://github.com/o/r/issues/7", issueNumber: 7 } as const;
+  const errorText = (view: Awaited<ReturnType<typeof render>>) => view.container.querySelector(".panel-draft-error")?.textContent;
+
+  it("cannot be submitted or revised again in a panel reopened during the submission", async () => {
+    const saved = deferred<string>();
+    sdk.client.patchDraft.mockReturnValueOnce(saved.promise);
+    sdk.client.streamProcess.mockImplementation(async (_id, onEvent) => onEvent(FILED));
+    const closed = await render(<PanelChat modeId="feedback" />);
+    await closed.click("Submit issue");
+    await closed.unmount();
+
+    const view = await render(<PanelChat modeId="feedback" />);
+    await view.click("Submit issue");
+    expect(errorText(view)).toContain("already being submitted");
+    await askToRevise(view);
+    expect(errorText(view)).toContain("already being submitted");
+    expect(reviseInput(view).value).toBe("shorter");
+    expect(sdk.client.nextTurn).not.toHaveBeenCalled();
+
+    await act(async () => saved.resolve("v1"));
+    expect(sdk.client.patchDraft).toHaveBeenCalledOnce();
+    expect(sdk.client.submit).toHaveBeenCalledOnce();
+
+    // The reopened panel did not see the result; it shows it instead of filing the draft again.
+    await view.click("Submit issue");
+    expect(view.container.textContent).toContain("Issue created!");
+    expect(sdk.client.submit).toHaveBeenCalledOnce();
+  });
+
+  it("submits nothing when another conversation is opened while the draft is being saved", async () => {
+    const saved = deferred<string>();
+    sdk.client.patchDraft.mockReturnValueOnce(saved.promise);
+    const view = await render(<PanelChat modeId="feedback" />);
+    await view.click("Submit issue");
+    sdk.conversation.newSession();
+    const other = { ...EDITED, title: "Other draft" };
+    sdk.conversation.state = { ...sdk.conversation.state, submissionId: "sub-2", draft: other };
+
+    await act(async () => saved.resolve("v1"));
+    expect(sdk.client.patchDraft.mock.calls).toEqual([["sub-1", EDITED]]);
+    expect(sdk.client.submit).not.toHaveBeenCalled();
+    expect(sdk.client.streamProcess).not.toHaveBeenCalled();
+    expect(sdk.conversation.state).toMatchObject({ submissionId: "sub-2", draft: other });
+    expect(sdk.conversation.isSubmitting()).toBe(false);
+  });
+
+  it("finishes an accepted submission after another conversation was opened, without touching that one", async () => {
+    await sdk.conversation.start("feedback");
+    sdk.conversation.state = { ...sdk.conversation.state, phase: "drafting", turns: [{ role: "user", content: "broken", timestamp: "t" }] };
+    const first = sdk.conversation.getCurrentSessionId();
+    const accepted = deferred<{ id: string }>();
+    sdk.client.submit.mockReturnValueOnce(accepted.promise);
+    sdk.client.streamProcess.mockImplementation(async (_id, onEvent) => onEvent(FILED));
+    const view = await render(<PanelChat modeId="feedback" />);
+    await view.click("Submit issue");
+    sdk.conversation.newSession();
+    sdk.conversation.setSubmissionId("sub-2");
+
+    await act(async () => accepted.resolve({ id: "sub-1" }));
+    expect(sdk.client.streamProcess.mock.calls[0][0]).toBe("sub-1");
+    expect(sdk.conversation.state).toMatchObject({ phase: "greeting", submissionId: "sub-2" });
+    sdk.conversation.switchToSession(first);
+    expect(sdk.conversation.state).toMatchObject({ phase: "submitted", issueNumber: 7 });
+  });
+
+  it("picks an accepted submission up again when its progress was lost, but only unchanged", async () => {
+    sdk.client.streamProcess.mockRejectedValueOnce(new Error("network"));
+    const view = await render(<PanelChat modeId="feedback" />);
+    await view.click("Submit issue");
+    expect(errorText(view)).toBe("network");
+
+    const closed = Object.assign(new Error("patchDraft failed (409)"), { status: 409 });
+    sdk.client.patchDraft.mockRejectedValue(closed);
+    await view.click("Submit issue");
+    expect(sdk.client.submit).toHaveBeenCalledOnce();
+    expect(sdk.client.streamProcess).toHaveBeenCalledTimes(2);
+
+    sdk.conversation.updateDraft({ ...EDITED, title: "Changed since" });
+    await view.click("Submit issue"); // shows the change
+    await view.click("Submit issue");
+    expect(errorText(view)).toBe("patchDraft failed (409)");
+    expect(sdk.client.streamProcess).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows why a revision failed and keeps the request", async () => {
+    sdk.client.nextTurn.mockRejectedValue(new Error("nextTurn failed (409)"));
+    const view = await render(<PanelChat modeId="feedback" />);
+    await askToRevise(view);
+    expect(errorText(view)).toBe("nextTurn failed (409)");
+    expect(reviseInput(view).value).toBe("shorter");
   });
 });

@@ -102,7 +102,8 @@ export class PanelApiClient {
     return res.json() as Promise<NextTurnResponse>;
   }
 
-  async patchDraft(id: string, draft: IssueDraft): Promise<void> {
+  /** Returns the version of the stored draft (undefined from a backend that has none yet). */
+  async patchDraft(id: string, draft: IssueDraft): Promise<string | undefined> {
     const res = await fetch(`${this.apiUrl}/v1/panel/draft/${id}`, {
       method: "PATCH",
       headers: this.headers(),
@@ -110,8 +111,9 @@ export class PanelApiClient {
     });
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`patchDraft failed (${res.status}): ${text}`);
+      throw Object.assign(new Error(`patchDraft failed (${res.status}): ${text}`), { status: res.status });
     }
+    return ((await res.json()) as { version?: string }).version;
   }
 
   async nextCommentTurn(req: {

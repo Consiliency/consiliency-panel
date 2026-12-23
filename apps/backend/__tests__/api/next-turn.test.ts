@@ -17,34 +17,14 @@ vi.mock("baml_client", () => ({
 import { b } from "baml_client";
 import { POST } from "../../app/v1/panel/next-turn/route";
 import * as supabaseLib from "../../lib/supabase";
+import { makeSubmissionRow } from "../helpers/submission-row";
 
 const DRAFT = { title: "Export fails", body: "Nothing happens", severity: "high", kind: "bug" };
 
-/** One stored submission. A write whose filters do not match it changes nothing, as in the database. */
-function mockSupabase(metadata: Record<string, unknown>, status = "drafting") {
-  const row: Record<string, unknown> = { id: "sub-1", product_key: "test", status, metadata, known_facts: {} };
-  const update = vi.fn();
-  const from = () => {
-    let values: Record<string, unknown> | null = null;
-    let matches = true;
-    const run = () => {
-      if (values && matches) { update(values); Object.assign(row, values); }
-      return { data: matches ? { ...row } : null, error: null };
-    };
-    const query = {
-      select: () => query,
-      insert: () => query,
-      update: (v: Record<string, unknown>) => { values = v; return query; },
-      eq: (column: string, value: unknown) => { matches &&= row[column] === value; return query; },
-      in: (column: string, allowed: unknown[]) => { matches &&= allowed.includes(row[column]); return query; },
-      single: async () => run(),
-      maybeSingle: async () => run(),
-      then: (resolve: (result: unknown) => void) => resolve(run()),
-    };
-    return query;
-  };
-  vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue({ from } as never);
-  return { update, row };
+function mockSupabase(metadata: Record<string, unknown>, status?: string) {
+  const mock = makeSubmissionRow(metadata, status);
+  vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue(mock.supabase);
+  return mock;
 }
 
 function post(userMessages: number) {
@@ -92,7 +72,10 @@ describe("POST /v1/panel/next-turn", () => {
     expect(b.NextTurn).not.toHaveBeenCalled();
     expect(b.DraftIssue).toHaveBeenCalledOnce();
     expect(vi.mocked(b.DraftIssue).mock.calls[0].at(-1)).toEqual({ client: "GeminiFlashLite" });
-    expect(update).toHaveBeenLastCalledWith({ metadata: { url: "u", draft: DRAFT }, kind: "bug" });
+    expect(update).toHaveBeenLastCalledWith({
+      metadata: { url: "u", draft: DRAFT, draft_version: expect.any(String) },
+      kind: "bug",
+    });
   });
 
   it("shows the models the page URL without query or fragment", async () => {

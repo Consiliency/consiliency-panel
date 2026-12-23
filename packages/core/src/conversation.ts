@@ -32,6 +32,8 @@ export class ConversationEngine {
   private currentSessionId: string = makeSessionId();
   private currentModeId: ModeId | null = null;
   private pendingTurns = new Set<{ submissionId: string | undefined }>();
+  private submitting = new Set<string>();
+  private queuedDrafts = new Map<string, IssueDraft>();
   private captureToken = 0;
 
   /** Changes whenever `state` becomes another conversation. Late results of the old one are dropped. */
@@ -91,6 +93,27 @@ export class ConversationEngine {
   /** The agent is still answering, so the stored draft may be about to change. */
   isTurnPending(): boolean {
     return [...this.pendingTurns].some((turn) => turn.submissionId === this.state.submissionId);
+  }
+
+  /** This conversation's draft is being submitted, possibly by a panel that was closed since. */
+  isSubmitting(): boolean {
+    return this.state.submissionId !== undefined && this.submitting.has(this.state.submissionId);
+  }
+
+  /** Marks the submission as in flight until the returned function is called. */
+  beginSubmission(submissionId: string): () => void {
+    this.submitting.add(submissionId);
+    return () => void this.submitting.delete(submissionId);
+  }
+
+  /** The backend accepted this draft. */
+  markQueued(submissionId: string, draft: IssueDraft): void {
+    this.queuedDrafts.set(submissionId, draft);
+  }
+
+  /** The backend already accepted exactly this draft, so it only has to be processed. */
+  isQueued(submissionId: string, draft: IssueDraft): boolean {
+    return this.queuedDrafts.get(submissionId) === draft;
   }
 
   private replaceConversation(): void {
@@ -280,11 +303,13 @@ export class ConversationEngine {
     this.state = { ...this.state, draft };
   }
 
-  async patchDraft(draft: IssueDraft): Promise<void> {
+  /** Returns the stored version, which the submission has to name. */
+  async patchDraft(draft: IssueDraft): Promise<string | undefined> {
     if (!this.client) throw new Error("ConversationEngine: client not set");
     if (!this.state.submissionId) throw new Error("ConversationEngine: no submissionId to patch");
-    await this.client.patchDraft(this.state.submissionId, draft);
+    // Before the request: afterwards another conversation may be open, or the user may have typed on.
     this.updateDraft(draft);
+    return this.client.patchDraft(this.state.submissionId, draft);
   }
 
   getKnownFacts(): KnownFacts | undefined {
@@ -309,13 +334,21 @@ export class ConversationEngine {
     };
   }
 
-  markSubmitted(issueUrl?: string, issueNumber?: number): void {
-    this.state = {
-      ...this.state,
+  /** Marks the conversation the submission belongs to, which may be a saved one by now. */
+  markSubmitted(issueUrl?: string, issueNumber?: number, submissionId = this.state.submissionId): void {
+    const mark = (state: ConversationState): ConversationState => ({
+      ...state,
       phase: "submitted",
-      issueUrl: issueUrl ?? this.state.issueUrl,
-      issueNumber: issueNumber ?? this.state.issueNumber,
-    };
+      issueUrl: issueUrl ?? state.issueUrl,
+      issueNumber: issueNumber ?? state.issueNumber,
+    });
+    if (submissionId === this.state.submissionId) {
+      this.state = mark(this.state);
+      return;
+    }
+    this.savedSessions = this.savedSessions.map((session) =>
+      session.state.submissionId === submissionId ? { ...session, state: mark(session.state) } : session,
+    );
   }
 
   async startCommentSession(issueNumber: number, issueUrl: string, issueBody: string): Promise<void> {

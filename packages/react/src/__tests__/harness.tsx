@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { ReactElement } from "react";
 import { vi } from "vitest";
+import type { ProcessEvent } from "@consiliency/panel-types";
 import { ConversationEngine, ModeRegistry } from "@consiliency/panel-core";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -10,9 +11,9 @@ import { ConversationEngine, ModeRegistry } from "@consiliency/panel-core";
 export function makeSdk() {
   const client = {
     uploadAttachment: vi.fn(async (_blob: Blob, name: string) => `https://s/${name}`),
-    patchDraft: vi.fn(async () => {}),
+    patchDraft: vi.fn(async (_id: string, _draft: unknown): Promise<string | undefined> => "v1"),
     submit: vi.fn(async (_payload: unknown) => ({ id: "sub-1" })),
-    streamProcess: vi.fn(async () => {}),
+    streamProcess: vi.fn(async (_id: string, _onEvent: (event: ProcessEvent) => void) => {}),
     nextTurn: vi.fn(),
   };
   const conversation = new ConversationEngine(new ModeRegistry());
