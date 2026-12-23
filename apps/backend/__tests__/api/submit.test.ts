@@ -109,3 +109,48 @@ describe("POST /v1/panel/submit", () => {
     expect(res.status).toBe(500);
   });
 });
+
+describe("POST /v1/panel/submit with an approved draft", () => {
+  const DRAFT_PAYLOAD = { ...VALID_PAYLOAD, submissionId: "sub-1", useDraft: true, confirmBypass: true };
+
+  async function submitDraft(payload: Partial<SubmissionPayload>, updateError: unknown = null) {
+    mockValidateApiKey.mockResolvedValue({ productKey: "test", maxTier: "guest" } as never);
+    const update = vi.fn();
+    vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            single: async () => ({
+              data: { id: "sub-1", product_key: "test", tier: "guest", metadata: { draft: { title: "T", body: "B" } } },
+            }),
+          }),
+        }),
+        update: (values: unknown) => {
+          update(values);
+          const result = Promise.resolve({ data: updateError ? null : { id: "sub-1" }, error: updateError });
+          return { eq: () => Object.assign(result, { select: () => ({ maybeSingle: () => result }) }) };
+        },
+      }),
+    } as never);
+    const res = await POST(makeRequest({ ...DRAFT_PAYLOAD, ...payload }));
+    return { res, stored: update.mock.calls[0][0] as Record<string, unknown> };
+  }
+
+  it("replaces the stored attachments, so a capture removed after the last turn is gone", async () => {
+    const { res, stored } = await submitDraft({ attachmentUrls: [] });
+    expect(res.status).toBe(202);
+    expect(stored).toMatchObject({ status: "pending", attachment_urls: [], screenshot_url: null });
+
+    const file = { url: "https://s/f.pdf", type: "file" as const, name: "f.pdf" };
+    expect((await submitDraft({ attachmentUrls: [file] })).stored.attachment_urls).toEqual([file]);
+  });
+
+  it("leaves the stored attachments alone when the client sends no list", async () => {
+    expect((await submitDraft({})).stored).not.toHaveProperty("attachment_urls");
+  });
+
+  it("fails when the row could not be updated", async () => {
+    vi.spyOn(console, "error").mockImplementationOnce(() => {});
+    expect((await submitDraft({ attachmentUrls: [] }, { message: "timeout" })).res.status).toBe(500);
+  });
+});

@@ -6,7 +6,7 @@ vi.mock("baml_client", () => ({ b: {} }));
 import { buildIssueFromDraft, getApprovedDraft } from "../../lib/approved-draft";
 
 const METADATA = {
-  url: "https://example.com/a",
+  url: "https://u:SECRET@example.com/a?token=SECRET#SECRET",
   title: "Page\n## Summary",
   userAgent: "Mozilla",
   viewport: { width: 10, height: 20 },
@@ -75,6 +75,7 @@ describe("buildIssueFromDraft", () => {
 
   it("keeps page data on one line and reports console output as counts", () => {
     const { environment, linked_evidence } = build({}).issue_sections;
+    expect(environment).toContain("- URL: https://example.com/a\n");
     expect(environment).toContain("- Page title: Page ## Summary\n");
     expect(linked_evidence).toBe("- screenshot-page-1.png: https://s/1.png\n- Console errors captured: 2");
   });

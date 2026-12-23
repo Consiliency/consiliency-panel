@@ -1,0 +1,42 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import type { ReactElement } from "react";
+import { vi } from "vitest";
+import { ConversationEngine, ModeRegistry } from "@consiliency/panel-core";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+/** The real conversation engine over a fake backend. */
+export function makeSdk() {
+  const client = {
+    uploadAttachment: vi.fn(async (_blob: Blob, name: string) => `https://s/${name}`),
+    patchDraft: vi.fn(async () => {}),
+    submit: vi.fn(async (_payload: unknown) => ({ id: "sub-1" })),
+    streamProcess: vi.fn(async () => {}),
+  };
+  const conversation = new ConversationEngine(new ModeRegistry());
+  conversation.setClient(client as never);
+  return {
+    client,
+    conversation,
+    config: { repo: "o/r" },
+    metadata: { collect: () => ({ url: "https://e.com" }), collectConsoleErrors: () => [], collectConsoleWarnings: () => [] },
+  };
+}
+
+export async function render(element: ReactElement) {
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  await act(async () => root.render(element));
+  return {
+    container,
+    unmount: () => act(async () => root.unmount()),
+    click: async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === label || b.getAttribute("aria-label") === label,
+      );
+      if (!button) throw new Error(`no button "${label}" in ${container.innerHTML}`);
+      await act(async () => button.click());
+    },
+  };
+}

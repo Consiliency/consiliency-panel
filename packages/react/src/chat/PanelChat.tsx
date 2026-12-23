@@ -165,38 +165,33 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
     if (!draft) return;
     submitInflightRef.current = true;
     setSubmitError(null);
-    const metadata = sdk.metadata.collect();
-    sdk.conversation.setMetadata(metadata);
-
-    // Persist latest inline edits before submission
-    if (sdk.conversation.state.submissionId) {
-      try {
-        await sdk.conversation.patchDraft(draft);
-      } catch (e) {
-        console.warn("[Panel] patchDraft failed:", e);
-      }
-    }
-
-    const payload: SubmissionPayload = {
-      transcript: sdk.conversation.state.turns.filter((t) => t.content !== "__preview__" && t.content !== "__draft__"),
-      metadata,
-      screenshotUrl: sdk.conversation.state.screenshotUrl,
-      attachmentUrls: sdk.conversation.state.attachmentUrls,
-      consoleErrors: sdk.metadata.collectConsoleErrors(),
-      consoleWarnings: sdk.metadata.collectConsoleWarnings(),
-      repo: sdk.config.repo,
-      submissionId: sdk.conversation.state.submissionId,
-      useDraft: true,
-      confirmBypass,
-      selectedModelId: sdk.conversation.state.selectedModelId,
-    };
-    if (sdk.config.navigationTracking) {
-      payload.navigationBreadcrumb = sdk.navigation.getBreadcrumb();
-    }
-    if (componentHint) payload.componentHint = componentHint;
-    const finalPayload = submissionEnhancer ? submissionEnhancer(payload) : payload;
-
     try {
+      const metadata = sdk.metadata.collect();
+      sdk.conversation.setMetadata(metadata);
+
+      // The backend files the stored draft, so what the user sees must be stored before submitting.
+      // If that fails, so does the submission: the card shows the error and keeps the edits.
+      await sdk.conversation.patchDraft(draft);
+
+      const payload: SubmissionPayload = {
+        transcript: sdk.conversation.state.turns.filter((t) => t.content !== "__preview__" && t.content !== "__draft__"),
+        metadata,
+        screenshotUrl: sdk.conversation.state.screenshotUrl,
+        attachmentUrls: sdk.conversation.state.attachmentUrls,
+        consoleErrors: sdk.metadata.collectConsoleErrors(),
+        consoleWarnings: sdk.metadata.collectConsoleWarnings(),
+        repo: sdk.config.repo,
+        submissionId: sdk.conversation.state.submissionId,
+        useDraft: true,
+        confirmBypass,
+        selectedModelId: sdk.conversation.state.selectedModelId,
+      };
+      if (sdk.config.navigationTracking) {
+        payload.navigationBreadcrumb = sdk.navigation.getBreadcrumb();
+      }
+      if (componentHint) payload.componentHint = componentHint;
+      const finalPayload = submissionEnhancer ? submissionEnhancer(payload) : payload;
+
       const { id } = await sdk.client.submit(finalPayload);
       let pipelineError: string | null = null;
       await sdk.client.streamProcess(id, (event: ProcessEvent) => {

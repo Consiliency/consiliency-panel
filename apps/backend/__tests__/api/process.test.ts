@@ -401,7 +401,7 @@ describe("POST /v1/panel/process/[id]", () => {
       selected_model_id: "claude-sonnet",
       component_hint: "src/components/SubmitButton.tsx",
       screenshot_kinds: ["page"],
-      navigation_summary: "Home (https://example.com) -> Dashboard (https://example.com/dashboard)",
+      navigation_summary: "Home (https://example.com/) -> Dashboard (https://example.com/dashboard)",
       context_summary: "Dashboard submission is blocked for authenticated users.",
     });
     expect(
@@ -597,9 +597,9 @@ describe("POST /v1/panel/process/[id]", () => {
     expect(screenshotKinds).toEqual(["page", "panel"]);
   });
 
-  function setup(metadata: Record<string, unknown>, repoLabels: string[]) {
+  function setup(metadata: Record<string, unknown>, repoLabels: string[], row: Partial<typeof MOCK_SUBMISSION> = {}) {
     const supabase = makeSupabaseMock({
-      submission: { ...MOCK_SUBMISSION, tier: "team", metadata: { ...MOCK_SUBMISSION.metadata, ...metadata } },
+      submission: { ...MOCK_SUBMISSION, ...row, tier: "team", metadata: { ...MOCK_SUBMISSION.metadata, ...metadata } },
     });
     vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue(supabase.client);
     vi.mocked(githubLib.parseRepo).mockImplementation((repo: string) => {
@@ -686,5 +686,63 @@ describe("POST /v1/panel/process/[id]", () => {
       "bug", "area-119",
       "source:panel", "target:host_app", "pipeline-intake:candidate", "target:pipeline_intake",
     ]);
+  });
+
+  describe("page URLs", () => {
+    const PAGE = "https://user:SECRET@example.com/reset?token=SECRET#SECRET";
+    const breadcrumb = [{ url: PAGE, title: "Reset", ts: "t" }, { url: "/x?token=SECRET", title: "Odd", ts: "t" }];
+
+    function expectSafe(gh: ReturnType<typeof makeGitHubMock>, supabase: ReturnType<typeof makeSupabaseMock>, events: unknown[]) {
+      const written = JSON.stringify([gh.createMock.mock.calls, supabase.insertIssue.mock.calls, events]);
+      expect(written).not.toContain("SECRET");
+      expect(written).toContain("https://example.com/reset");
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "pipeline_handoff",
+        forwardableMetadata: expect.objectContaining({
+          page_url: "https://example.com/reset",
+          navigation_summary: "Reset (https://example.com/reset) -> Odd",
+        }),
+      }));
+    }
+
+    it("lose query, fragment and credentials in the issue, the record and the event", async () => {
+      const { supabase, gh } = setup({ draft: APPROVED, url: PAGE, referrer: PAGE }, [], { navigation_breadcrumb: breadcrumb });
+      await setupBamlMocks();
+      expectSafe(gh, supabase, await process());
+    });
+
+    it("never reach the models of the legacy path in full", async () => {
+      const { supabase, gh } = setup({ url: PAGE, referrer: PAGE }, [], { navigation_breadcrumb: breadcrumb });
+      const b = await setupBamlMocks();
+      expectSafe(gh, supabase, await process());
+      expect(JSON.stringify([vi.mocked(b.ClassifyIssue).mock.calls, vi.mocked(b.FormatAsGitHubIssue).mock.calls]))
+        .not.toContain("SECRET");
+    });
+
+    it("are cut when an older stored handoff is replayed", async () => {
+      const supabase = makeSupabaseMock({
+        idempotencyAcquired: false,
+        existingStatus: "completed",
+        existingIssue: {
+          github_issue_url: "https://github.com/Owner/app-repo/issues/42",
+          github_issue_number: 42,
+          plain_summary: "s",
+          technical_details: {
+            pipelineHandoff: {
+              status: "candidate",
+              forwardableMetadata: { page_url: PAGE, page_title: "Reset", navigation_summary: `Reset (${PAGE})` },
+            },
+          } as unknown as PanelIssueTechnicalDetails,
+        },
+      });
+      vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue(supabase.client);
+
+      const [handoff] = await process();
+      expect(handoff.forwardableMetadata).toEqual({
+        page_url: "https://example.com/reset",
+        page_title: "Reset",
+        navigation_summary: "Reset (https://example.com/reset)",
+      });
+    });
   });
 });

@@ -60,13 +60,21 @@ export async function PATCH(
   const draft = body.draft as IssueDraft & { severity: IssueSeverity; kind: IssueKind };
   const meta = ((row.metadata as Record<string, unknown>) ?? {}) as Record<string, unknown>;
 
-  await supabase
+  // The client submits only after this succeeds: a lost write would file the previous draft.
+  const { data: saved, error } = await supabase
     .from("panel_submissions")
     .update({
       metadata: { ...meta, draft },
       kind: draft.kind,
     })
-    .eq("id", id);
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  if (error || !saved) {
+    console.error("[draft] update failed:", error);
+    return withCors(Response.json({ error: "Failed to save the draft" }, { status: 500 }), req);
+  }
 
   return withCors(Response.json({ ok: true }), req);
 }

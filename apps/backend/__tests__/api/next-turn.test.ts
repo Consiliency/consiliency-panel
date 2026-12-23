@@ -45,7 +45,7 @@ async function turn(userMessages: number) {
       userText: "answer",
       selectedModelId: "gemini-3.1-flash-lite",
       repo: "o/r",
-      metadata: { url: "https://example.com" },
+      metadata: { url: "https://example.com/a?token=SECRET#SECRET" },
       transcript,
     }),
   }));
@@ -75,6 +75,14 @@ describe("POST /v1/panel/next-turn", () => {
     expect(b.DraftIssue).toHaveBeenCalledOnce();
     expect(vi.mocked(b.DraftIssue).mock.calls[0].at(-1)).toEqual({ client: "GeminiFlashLite" });
     expect(update).toHaveBeenLastCalledWith({ metadata: { url: "u", draft: DRAFT }, kind: "bug" });
+  });
+
+  it("shows the models the page URL without query or fragment", async () => {
+    mockSupabase({});
+    await turn(2);
+    await turn(3);
+    expect(vi.mocked(b.NextTurn).mock.calls[0][2]).toMatchObject({ url: "https://example.com/a" });
+    expect(vi.mocked(b.DraftIssue).mock.calls[0][2]).toMatchObject({ url: "https://example.com/a" });
   });
 
   it("revises the stored draft on later messages", async () => {

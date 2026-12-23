@@ -8,6 +8,7 @@ import type {
   SubmissionMetadata,
 } from "@consiliency/panel-types";
 import { scrubSecrets } from "./agent-guardrails";
+import { sanitizePageUrl } from "./page-url";
 
 /** What the process route needs to file an issue, whoever produced it (template or LLM). */
 export interface FormattedIssue {
@@ -130,7 +131,7 @@ export function buildIssueFromDraft(args: {
   const priority = SEVERITY_PRIORITY[draft.severity];
   const hint = `User-approved ${draft.kind} report, ${draft.severity} severity`;
   const environment = bullets([
-    ["URL", metadata.url],
+    ["URL", sanitizePageUrl(metadata.url)],
     ["Page title", metadata.title],
     ["Submitted", metadata.timestamp],
     ["User agent", metadata.userAgent],

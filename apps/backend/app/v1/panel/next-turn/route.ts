@@ -13,6 +13,7 @@ import {
   persistKnownFacts,
   toBamlFacts,
 } from "@/lib/known-facts";
+import { sanitizePageUrl } from "@/lib/page-url";
 import { buildAppContext, checkTopic, scrubSecrets } from "@/lib/agent-guardrails";
 import type {
   ConversationTurn,
@@ -217,7 +218,8 @@ export async function POST(req: Request): Promise<Response> {
   const selectedModelId = betaEnabled ? body.selectedModelId ?? DEFAULT_MODEL_ID : DEFAULT_MODEL_ID;
   const clientName = resolveBamlClient(selectedModelId);
 
-  const bamlMetadata = body.metadata;
+  // The model may quote the page URL in a draft, so it gets one without query, fragment or credentials.
+  const bamlMetadata = { ...body.metadata, url: sanitizePageUrl(body.metadata?.url) };
 
   const turns = sanitizeTurns(body.transcript ?? []);
 

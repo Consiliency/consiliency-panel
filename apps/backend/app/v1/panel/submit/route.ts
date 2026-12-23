@@ -74,15 +74,29 @@ export async function POST(req: Request): Promise<Response> {
       }
     }
 
-    await supabase
+    // The row holds the attachments of the last chat turn. The client's list is newer: a capture the
+    // user removed since then must not be published.
+    const attachments = Array.isArray(body.attachmentUrls)
+      ? { attachment_urls: body.attachmentUrls, screenshot_url: body.screenshotUrl || null }
+      : {};
+
+    const { data: queued, error: queueError } = await supabase
       .from("panel_submissions")
       .update({
         status: "pending",
+        ...attachments,
         selected_model_id: isBetaModelSelectionEnabled()
           ? body.selectedModelId ?? DEFAULT_MODEL_ID
           : DEFAULT_MODEL_ID,
       })
-      .eq("id", body.submissionId);
+      .eq("id", body.submissionId)
+      .select("id")
+      .maybeSingle();
+
+    if (queueError || !queued) {
+      console.error("[submit] update failed:", queueError);
+      return withCors(Response.json({ error: "Failed to record submission" }, { status: 500 }), req);
+    }
 
     return withCors(Response.json({ id: body.submissionId }, { status: 202 }), req);
   }

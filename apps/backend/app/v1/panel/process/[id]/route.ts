@@ -4,6 +4,7 @@ import { getGitHubClient, parseRepo } from "@/lib/github";
 import { corsPreflight, withCors } from "@/lib/cors";
 import { buildIssueFromDraft, getApprovedDraft, type FormattedIssue } from "@/lib/approved-draft";
 import { keepRepoLabels } from "@/lib/issue-labels";
+import { sanitizePageUrl, sanitizeUrlsInText } from "@/lib/page-url";
 import { BamlValidationError } from "@boundaryml/baml";
 import {
   PANEL_PIPELINE_ISSUE_BODY_SECTIONS,
@@ -100,7 +101,7 @@ function summarizeNavigation(
   if (!navigation?.length) return undefined;
   return navigation
     .slice(0, 5)
-    .map((entry) => `${entry.title} (${entry.url})`)
+    .map((entry) => (entry.url ? `${entry.title} (${entry.url})` : entry.title))
     .join(" -> ");
 }
 
@@ -150,6 +151,19 @@ function buildForwardableMetadata(args: {
     screenshot_kinds: screenshotKinds.length > 0 ? screenshotKinds : undefined,
     navigation_summary: summarizeNavigation(navigationBreadcrumb),
     context_summary: contextSummary || undefined,
+  };
+}
+
+/** Handoffs stored before URLs were sanitized still hold full ones. */
+function sanitizeStoredMetadata(
+  metadata: PanelPipelineForwardableMetadata,
+): PanelPipelineForwardableMetadata {
+  return {
+    ...metadata,
+    page_url: sanitizePageUrl(metadata.page_url),
+    ...(metadata.navigation_summary
+      ? { navigation_summary: sanitizeUrlsInText(metadata.navigation_summary) }
+      : {}),
   };
 }
 
@@ -251,7 +265,7 @@ export async function POST(
                 handoffStatus: storedDetails.pipelineHandoff.status,
                 issueLabels: storedDetails.pipelineHandoff.issueLabels,
                 trackingMarkers: storedDetails.pipelineHandoff.trackingMarkers,
-                forwardableMetadata: storedDetails.pipelineHandoff.forwardableMetadata,
+                forwardableMetadata: sanitizeStoredMetadata(storedDetails.pipelineHandoff.forwardableMetadata),
                 pipelineHint: storedDetails.pipelineHandoff.pipelineHint,
               })));
             }
@@ -295,7 +309,9 @@ export async function POST(
         }
 
         const sub = submission as PanelSubmission;
-        const navigationBreadcrumb = (sub as any).navigation_breadcrumb as Array<{url: string; title: string; ts: string}> | null;
+        // URLs are cut to scheme, host and path here, before any model, issue or event sees them.
+        const navigationBreadcrumb = ((sub as any).navigation_breadcrumb as Array<{url: string; title: string; ts: string}> | null)
+          ?.map((entry) => ({ ...entry, url: sanitizePageUrl(entry.url) })) ?? null;
         const componentHint = (sub as any).component_hint as string | null;
         const attachmentUrls = (sub as any).attachment_urls as Array<{url: string; type: string; name: string}> | null;
         const consoleErrors = (sub as any).console_errors as string[] | null;
@@ -305,7 +321,12 @@ export async function POST(
         // Path: baml_client/ at repo root → 6 levels up from this route file
         const { b } = await import("baml_client");
 
-        const bamlMetadata = sub.metadata as SubmissionMetadata;
+        const storedMetadata = sub.metadata as SubmissionMetadata;
+        const bamlMetadata: SubmissionMetadata = {
+          ...storedMetadata,
+          url: sanitizePageUrl(storedMetadata.url),
+          referrer: sanitizePageUrl(storedMetadata.referrer),
+        };
         const screenshotKinds = getScreenshotKinds(attachmentUrls);
 
         // ── Routing: decide target repo ──────────────────────────────────────────

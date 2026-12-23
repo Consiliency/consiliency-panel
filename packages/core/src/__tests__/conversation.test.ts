@@ -119,6 +119,18 @@ describe("ConversationEngine (scripted)", () => {
     expect(engine.state.attachmentUrls?.[1].type).toBe("file");
   });
 
+  it("removeAttachment() forgets the attachment and its preview, and nothing else", () => {
+    engine.addAttachment({ url: "https://example.com/a.png", type: "screenshot", name: "a.png" });
+    engine.addAttachment({ url: "https://example.com/b.pdf", type: "file", name: "b.pdf" });
+    engine.setScreenshotUrl("https://example.com/a.png");
+    engine.removeAttachment("https://example.com/b.pdf");
+    expect(engine.state.screenshotUrl).toBe("https://example.com/a.png");
+    engine.removeAttachment("https://example.com/a.png");
+    expect(engine.state.screenshotUrl).toBeUndefined();
+    // An empty list, not undefined: the backend must be told that nothing is left.
+    expect(engine.state.attachmentUrls).toEqual([]);
+  });
+
   it("getPreview() surfaces screenshotUrl and attachmentUrls", async () => {
     await engine.start("feedback");
     for (let i = 0; i < SCRIPTED_FEEDBACK.questions.length; i++) {

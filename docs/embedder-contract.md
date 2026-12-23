@@ -189,7 +189,7 @@ The frozen tracking-marker keys, all set by code, are:
 
 The only fields that may travel downstream as structured intake metadata are:
 
-- page URL
+- page URL (scheme, host and path only: query, fragment and credentials are removed, here and in the issue)
 - page title
 - submission timestamp
 - GitHub login

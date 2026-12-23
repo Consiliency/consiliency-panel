@@ -12,7 +12,12 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
   const { sdk, panelElementRef } = usePanelContext();
   const [capturing, setCapturing] = useState(false);
   const [dataUrl, setDataUrl] = useState<string | null>(null);
-  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  // Restored from the conversation, so a capture can still be removed after this component remounts
+  // (panel reopened, session switched). While commenting, the capture is already published.
+  const [capture, setCapture] = useState<{ url: string; thumbnail: string } | null>(() => {
+    const { screenshotUrl, phase } = sdk.conversation.state;
+    return screenshotUrl && phase !== "commenting" ? { url: screenshotUrl, thumbnail: screenshotUrl } : null;
+  });
   const [pendingPanelBlob, setPendingPanelBlob] = useState<Blob | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,7 +46,7 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
       sdk.conversation.setScreenshotUrl(url);
       sdk.conversation.addAttachment({ url, type: "screenshot", name: pageName, screenshotKind: "page" });
       // Create object URL just for thumbnail display
-      setThumbnail(URL.createObjectURL(blob));
+      setCapture({ url, thumbnail: URL.createObjectURL(blob) });
       onCaptured(url);
 
       // Upload the panel capture in the background as a second attachment so
@@ -50,6 +55,8 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
         const panelName = `screenshot-panel-${ts}.png`;
         try {
           const panelUrl = await sdk.client.uploadAttachment(pendingPanelBlob, panelName);
+          // Removed (or another session opened) while this was uploading: drop it too.
+          if (!sdk.conversation.state.attachmentUrls?.some((ref) => ref.url === url)) return;
           sdk.conversation.addAttachment({ url: panelUrl, type: "screenshot", name: panelName, screenshotKind: "panel" });
         } catch {
           /* panel upload failed — page screenshot still goes through */
@@ -60,6 +67,19 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
     } finally {
       setPendingPanelBlob(null);
     }
+  };
+
+  /** Remove the page capture and the panel capture that was taken with it. */
+  const handleRemove = () => {
+    if (!capture) return;
+    const attachments = sdk.conversation.state.attachmentUrls ?? [];
+    const page = attachments.find((ref) => ref.url === capture.url);
+    const panelName = page?.name.replace("screenshot-page-", "screenshot-panel-");
+    for (const ref of attachments) {
+      if (ref.type === "screenshot" && ref.name === panelName) sdk.conversation.removeAttachment(ref.url);
+    }
+    sdk.conversation.removeAttachment(capture.url);
+    setCapture(null);
   };
 
   return (
@@ -77,11 +97,11 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
           <button onClick={() => setError(null)} aria-label="Dismiss">×</button>
         </div>
       )}
-      {thumbnail ? (
+      {capture ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "0 0 8px" }}>
-          <img src={thumbnail} alt="Screenshot" style={{ width: 48, height: 32, objectFit: "cover", borderRadius: 4, border: "1px solid var(--panel-border)" }} />
+          <img src={capture.thumbnail} alt="Screenshot" style={{ width: 48, height: 32, objectFit: "cover", borderRadius: 4, border: "1px solid var(--panel-border)" }} />
           <button
-            onClick={() => { setThumbnail(null); sdk.conversation.setScreenshotUrl(""); }}
+            onClick={handleRemove}
             style={{ fontSize: 11, background: "none", border: "none", cursor: "pointer", color: "var(--panel-fg)", opacity: 0.6 }}
           >
             Remove

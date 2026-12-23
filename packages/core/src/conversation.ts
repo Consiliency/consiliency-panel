@@ -73,6 +73,15 @@ export class ConversationEngine {
     };
   }
 
+  /** Forget an attachment, so that it is neither sent nor published. */
+  removeAttachment(url: string): void {
+    this.state = {
+      ...this.state,
+      attachmentUrls: this.state.attachmentUrls?.filter((ref) => ref.url !== url),
+      screenshotUrl: this.state.screenshotUrl === url ? undefined : this.state.screenshotUrl,
+    };
+  }
+
   async start(modeId: ModeId): Promise<ConversationTurn> {
     const mode = this.registry.get(modeId);
     this.currentModeId = modeId;
