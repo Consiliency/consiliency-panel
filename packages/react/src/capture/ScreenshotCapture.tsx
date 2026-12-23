@@ -16,8 +16,11 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   // Read from the conversation, not kept here: this component remounts (panel reopened, session
   // switched) while a capture is attached or uploading. While commenting, the old one is published.
-  const { screenshotUrl, phase } = sdk.conversation.state;
-  const captureUrl = phase !== "commenting" || thumbnail?.url === screenshotUrl ? screenshotUrl : undefined;
+  const getCaptureUrl = () => {
+    const { screenshotUrl, phase } = sdk.conversation.state;
+    return phase !== "commenting" || thumbnail?.url === screenshotUrl ? screenshotUrl : undefined;
+  };
+  const captureUrl = getCaptureUrl();
   const [error, setError] = useState<string | null>(null);
 
   const handleCapture = async () => {
@@ -35,6 +38,8 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
 
   /** Remove the page capture and the panel capture that was taken with it. */
   const removeCapture = () => {
+    // Asked again: an upload started before a remount can land without rendering this component.
+    const captureUrl = getCaptureUrl();
     if (!captureUrl) return;
     const attachments = sdk.conversation.state.attachmentUrls ?? [];
     const page = attachments.find((ref) => ref.url === captureUrl);

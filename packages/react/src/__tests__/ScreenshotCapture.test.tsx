@@ -116,6 +116,16 @@ describe("a page upload that finishes late", () => {
     expect(view.container.textContent).not.toContain("Remove");
   });
 
+  it("is replaced when it lands in a reopened panel while the next capture is being annotated", async () => {
+    await (await capture()).unmount();
+    const reopened = await render(<ScreenshotCapture onCaptured={() => {}} />);
+    await reopened.click("Add screenshot");
+    await finish(0, "https://s/first.png");
+    await reopened.click("Done");
+    await finish(1, "https://s/second.png");
+    expect(urls()).toEqual(["https://s/second.png", "https://s/panel.png"]);
+  });
+
   it("can be removed when the panel was reopened meanwhile", async () => {
     await (await capture()).unmount();
     const reopened = await render(<ScreenshotCapture onCaptured={() => {}} />);
