@@ -18,6 +18,8 @@ interface EditableProps {
   onSubmit: () => Promise<void> | void;
   onRequestChanges?: (text: string) => void;
   screenshotUrl?: string;
+  /** The agent is changing the draft: it cannot be submitted until the new one is shown */
+  revising?: boolean;
   /** When mode is "comment", hide title + kind inputs — body is the only field */
   mode?: "issue" | "comment";
 }
@@ -59,6 +61,7 @@ function EditableDraft({
   onSubmit,
   onRequestChanges,
   screenshotUrl,
+  revising = false,
   mode = "issue",
 }: EditableProps) {
   const [submitting, setSubmitting] = useState(false);
@@ -87,7 +90,8 @@ function EditableDraft({
     }
   };
 
-  const disabled = submitting || (commentMode ? !draft.body.trim() : !draft.title.trim() || !draft.body.trim());
+  const busy = submitting || revising;
+  const disabled = busy || (commentMode ? !draft.body.trim() : !draft.title.trim() || !draft.body.trim());
 
   return (
     <div className="panel-preview panel-draft-edit">
@@ -158,7 +162,7 @@ function EditableDraft({
                   setSubmitting(false);
                 }
               }}
-              disabled={submitting}
+              disabled={busy}
             >
               Submit anyway
             </button>
@@ -192,6 +196,7 @@ function EditableDraft({
             className="panel-draft-revise-input"
             value={reviseText}
             placeholder="Or ask the agent to revise…"
+            disabled={busy}
             onChange={(e) => setReviseText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && reviseText.trim()) {

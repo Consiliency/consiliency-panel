@@ -700,7 +700,7 @@ describe("POST /v1/panel/process/[id]", () => {
         type: "pipeline_handoff",
         forwardableMetadata: expect.objectContaining({
           page_url: "https://example.com/reset",
-          navigation_summary: "Reset (https://example.com/reset) -> Odd",
+          navigation_summary: "Reset (https://example.com/reset) -> Odd (/x)",
         }),
       }));
     }
@@ -730,7 +730,7 @@ describe("POST /v1/panel/process/[id]", () => {
           technical_details: {
             pipelineHandoff: {
               status: "candidate",
-              forwardableMetadata: { page_url: PAGE, page_title: "Reset", navigation_summary: `Reset (${PAGE})` },
+              forwardableMetadata: { page_url: PAGE, page_title: "Reset", navigation_summary: `Reset (${PAGE}) -> Odd (/x?token=SECRET#SECRET)` },
             },
           } as unknown as PanelIssueTechnicalDetails,
         },
@@ -741,7 +741,7 @@ describe("POST /v1/panel/process/[id]", () => {
       expect(handoff.forwardableMetadata).toEqual({
         page_url: "https://example.com/reset",
         page_title: "Reset",
-        navigation_summary: "Reset (https://example.com/reset)",
+        navigation_summary: "Reset (https://example.com/reset) -> Odd (/x)",
       });
     });
   });

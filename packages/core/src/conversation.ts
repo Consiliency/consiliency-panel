@@ -31,6 +31,11 @@ export class ConversationEngine {
   private savedSessions: SavedSession[] = [];
   private currentSessionId: string = makeSessionId();
   private currentModeId: ModeId | null = null;
+  private pendingTurns = new Set<{ submissionId: string | undefined }>();
+  private captureToken = 0;
+
+  /** Changes whenever `state` becomes another conversation. Late results of the old one are dropped. */
+  generation = 0;
 
   state: ConversationState = {
     turns: [],
@@ -71,6 +76,26 @@ export class ConversationEngine {
       ...this.state,
       attachmentUrls: [...(this.state.attachmentUrls ?? []), ref],
     };
+  }
+
+  /** Start a page capture upload. It supersedes any earlier one that is still running. */
+  beginCapture(): number {
+    return ++this.captureToken;
+  }
+
+  /** False once a newer capture was started or the conversation was replaced. */
+  isCurrentCapture(token: number): boolean {
+    return token === this.captureToken;
+  }
+
+  /** The agent is still answering, so the stored draft may be about to change. */
+  isTurnPending(): boolean {
+    return [...this.pendingTurns].some((turn) => turn.submissionId === this.state.submissionId);
+  }
+
+  private replaceConversation(): void {
+    this.generation++;
+    this.captureToken++;
   }
 
   /** Forget an attachment, so that it is neither sent nor published. */
@@ -155,6 +180,9 @@ export class ConversationEngine {
     if (!this.context) throw new Error("ConversationEngine: context not set");
     if (!this.metadata) throw new Error("ConversationEngine: metadata not set");
 
+    const { generation } = this;
+    const pending = { submissionId: this.state.submissionId };
+    this.pendingTurns.add(pending);
     const res = await this.client.nextTurn({
       submissionId: this.state.submissionId,
       userText,
@@ -168,7 +196,12 @@ export class ConversationEngine {
       navigationBreadcrumb: this.context.navigationBreadcrumb,
       componentHint: this.context.componentHint,
       githubLogin: this.context.githubLogin,
-    });
+    }).finally(() => this.pendingTurns.delete(pending));
+
+    if (generation !== this.generation) {
+      // Another conversation is open now: this answer must not touch its draft or submission id.
+      return { role: "assistant", content: "", timestamp: new Date().toISOString(), kind: "agent" };
+    }
 
     if (res.submissionId) {
       this.state = { ...this.state, submissionId: res.submissionId };
@@ -364,6 +397,7 @@ export class ConversationEngine {
   }
 
   reset(): void {
+    this.replaceConversation();
     this.state = {
       turns: [],
       phase: "greeting",
@@ -398,6 +432,7 @@ export class ConversationEngine {
     this.savedSessions = this.savedSessions.filter((s) => s.id !== id);
     this.currentSessionId = target.id;
     this.currentModeId = target.modeId;
+    this.replaceConversation();
     this.state = { ...target.state };
     return target.id;
   }

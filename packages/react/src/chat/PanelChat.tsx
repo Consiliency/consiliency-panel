@@ -103,7 +103,8 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
   }, [turns, preview, draft]);
 
   const sendUserText = async (text: string) => {
-    if (!text.trim() || isLoading) return;
+    // A revision during a submission could replace the draft that is being filed.
+    if (!text.trim() || isLoading || submitInflightRef.current) return;
     setIsLoading(true);
     try {
       sdk.conversation.setMetadata(sdk.metadata.collect());
@@ -163,6 +164,14 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
   const submitAgenticDraft = async (confirmBypass = false) => {
     if (submitInflightRef.current) return;
     if (!draft) return;
+    // Asked of the conversation, because a reopened panel does not know what the closed one started.
+    if (sdk.conversation.isTurnPending()) {
+      throw new Error("The agent is still revising this draft. Try again when it is done.");
+    }
+    if (sdk.conversation.state.draft !== draft) {
+      syncFromSdk();
+      throw new Error("The agent has revised this draft. Check it, then submit again.");
+    }
     submitInflightRef.current = true;
     setSubmitError(null);
     try {
@@ -328,6 +337,7 @@ export function PanelChat({ modeId, componentHint, submissionEnhancer, renderInp
             }}
             onSubmit={() => submitAgenticDraft(Boolean(submitError))}
             onRequestChanges={requestDraftChanges}
+            revising={isLoading}
             screenshotUrl={sdk.conversation.state.screenshotUrl}
           />
         )}

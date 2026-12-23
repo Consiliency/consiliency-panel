@@ -13,9 +13,11 @@ export function makeSdk() {
     patchDraft: vi.fn(async () => {}),
     submit: vi.fn(async (_payload: unknown) => ({ id: "sub-1" })),
     streamProcess: vi.fn(async () => {}),
+    nextTurn: vi.fn(),
   };
   const conversation = new ConversationEngine(new ModeRegistry());
   conversation.setClient(client as never);
+  conversation.setContext({ repo: "o/r" });
   return {
     client,
     conversation,
@@ -24,12 +26,21 @@ export function makeSdk() {
   };
 }
 
+/** A promise that the test settles. */
+export function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
 export async function render(element: ReactElement) {
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   await act(async () => root.render(element));
   return {
     container,
+    rerender: (next: ReactElement) => act(async () => root.render(next)),
     unmount: () => act(async () => root.unmount()),
     click: async (label: string) => {
       const button = [...container.querySelectorAll("button")].find(

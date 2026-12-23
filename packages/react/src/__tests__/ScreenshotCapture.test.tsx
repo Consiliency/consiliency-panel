@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { makeSdk, render } from "./harness";
+import { deferred, makeSdk, render } from "./harness";
 
 let sdk: ReturnType<typeof makeSdk>;
 
@@ -61,5 +61,77 @@ describe("removing a capture", () => {
     const reopened = await render(<ScreenshotCapture onCaptured={() => {}} />);
     await reopened.click("Remove");
     expect(sdk.conversation.state.attachmentUrls).toEqual([FILE]);
+  });
+});
+
+describe("a page upload that finishes late", () => {
+  let uploads: Array<ReturnType<typeof deferred<string>>>;
+  const finish = (i: number, url: string) => act(async () => uploads[i].resolve(url));
+  const urls = () => sdk.conversation.state.attachmentUrls?.map((a) => a.url) ?? [];
+
+  beforeEach(() => {
+    sdk = makeSdk();
+    uploads = [];
+    // Page uploads wait for the test; panel uploads finish at once.
+    sdk.client.uploadAttachment.mockImplementation((_blob, name) => {
+      if (name.startsWith("screenshot-panel-")) return Promise.resolve("https://s/panel.png");
+      const upload = deferred<string>();
+      uploads.push(upload);
+      return upload.promise;
+    });
+  });
+
+  it("is dropped when a newer capture was started, in either order", async () => {
+    const view = await capture();
+    await view.click("Add screenshot");
+    await view.click("Done");
+    await finish(1, "https://s/second.png");
+    await finish(0, "https://s/first.png");
+    expect(urls()).toEqual(["https://s/second.png", "https://s/panel.png"]);
+    expect(sdk.conversation.state.screenshotUrl).toBe("https://s/second.png");
+
+    await view.click("Remove");
+    expect(urls()).toEqual([]);
+  });
+
+  it("is replaced when it lands while the next capture is being annotated", async () => {
+    const view = await capture();
+    await view.click("Add screenshot");
+    await finish(0, "https://s/first.png");
+    await view.click("Done");
+    await finish(1, "https://s/second.png");
+    expect(urls()).toEqual(["https://s/second.png", "https://s/panel.png"]);
+  });
+
+  it.each([
+    ["a new session", () => { sdk.conversation.newSession(); }],
+    ["a reset conversation", () => { sdk.conversation.reset(); }],
+  ])("does not reach %s", async (_name, change) => {
+    const view = await capture();
+    change();
+    await finish(0, "https://s/late.png");
+    expect(urls()).toEqual([]);
+    expect(sdk.conversation.state.screenshotUrl).toBeUndefined();
+    expect(sdk.client.uploadAttachment).toHaveBeenCalledOnce();
+    expect(view.container.textContent).not.toContain("Remove");
+  });
+
+  it("can be removed when the panel was reopened meanwhile", async () => {
+    await (await capture()).unmount();
+    const reopened = await render(<ScreenshotCapture onCaptured={() => {}} />);
+    await finish(0, "https://s/late.png");
+    await reopened.rerender(<ScreenshotCapture onCaptured={() => {}} />);
+    await reopened.click("Remove");
+    expect(urls()).toEqual([]);
+  });
+
+  it("does not report the failure of a superseded upload", async () => {
+    const view = await capture();
+    await view.click("Add screenshot");
+    await view.click("Done");
+    await act(async () => uploads[0].reject(new Error("network")));
+    expect(view.container.querySelector("[role=alert]")).toBeNull();
+    await act(async () => uploads[1].reject(new Error("network")));
+    expect(view.container.querySelector("[role=alert]")).not.toBeNull();
   });
 });

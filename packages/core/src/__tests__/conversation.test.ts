@@ -175,6 +175,29 @@ describe("ConversationEngine (agentic)", () => {
     return { submissionId, toolCall, knownFacts: {} };
   }
 
+  it("an answer that arrives after another session was opened does not change that session", async () => {
+    let answer!: (res: NextTurnResponse) => void;
+    const { engine } = makeAgenticEngine(() => new Promise((resolve) => { answer = resolve; }));
+    await engine.start("feedback");
+    engine.setSubmissionId("sub-a");
+    const turn = engine.respond("feedback", "shorter");
+    expect(engine.isTurnPending()).toBe(true);
+    const a = engine.getCurrentSessionId();
+
+    engine.newSession();
+    expect(engine.isTurnPending()).toBe(false);
+    engine.switchToSession(a);
+    expect(engine.isTurnPending()).toBe(true);
+    engine.newSession();
+
+    const draft = { title: "A", body: "a", severity: "low" as const, kind: "bug" as const };
+    answer({ submissionId: "sub-a", toolCall: { type: "revise_draft", draft }, knownFacts: {} });
+    await turn;
+    expect(engine.state).toEqual({ turns: [], phase: "greeting", questionIndex: 0 });
+    engine.switchToSession(a);
+    expect(engine.isTurnPending()).toBe(false);
+  });
+
   it("ask_follow_up appends an agent turn with kind=agent", async () => {
     const { engine } = makeAgenticEngine(async () =>
       response({ type: "ask_follow_up", question: "When did it start?", reason: "need timing" }),

@@ -31,6 +31,8 @@ const MAX_TURN_CONTENT = 4000;
 const MAX_TRANSCRIPT_TURNS = 40;
 /** From this many user messages on, the turn is always a draft: no more questions. */
 const DRAFT_AFTER_USER_MESSAGES = 3;
+/** A submission may change only before it is submitted, or after filing it failed. */
+const OPEN_STATUSES = ["drafting", "failed"];
 
 function sanitize(text: string): string {
   return scrubSecrets(
@@ -104,6 +106,18 @@ function toToolCall(out: {
         reason: "agent returned unknown tool call type",
       };
   }
+}
+
+/** The answer when a write to the submission did not take a row. */
+function notSaved(error: unknown, req: Request): Response {
+  if (error) {
+    console.error("[next-turn] submission update failed:", error);
+    return withCors(Response.json({ error: "Failed to save the conversation" }, { status: 500 }), req);
+  }
+  return withCors(
+    Response.json({ error: "This submission can no longer be changed" }, { status: 409 }),
+    req,
+  );
 }
 
 export async function POST(req: Request): Promise<Response> {
@@ -184,7 +198,7 @@ export async function POST(req: Request): Promise<Response> {
     submissionId = created.id as string;
   } else {
     // Append the latest transcript + refresh selected model
-    await supabase
+    const { data: open, error } = await supabase
       .from("panel_submissions")
       .update({
         transcript: sanitizeTurns(body.transcript ?? []),
@@ -196,7 +210,11 @@ export async function POST(req: Request): Promise<Response> {
           : DEFAULT_MODEL_ID,
       })
       .eq("id", submissionId)
-      .eq("product_key", key.productKey);
+      .eq("product_key", key.productKey)
+      .in("status", OPEN_STATUSES)
+      .select("id")
+      .maybeSingle();
+    if (error || !open) return notSaved(error, req);
   }
 
   // Load prior known facts, update with the latest user text
@@ -276,15 +294,23 @@ export async function POST(req: Request): Promise<Response> {
       .from("panel_submissions")
       .select("metadata")
       .eq("id", submissionId)
+      .eq("product_key", key.productKey)
       .single();
     const meta = ((row?.metadata as Record<string, unknown>) ?? {}) as Record<string, unknown>;
-    await supabase
+    // The status is part of the write: the user may have submitted while the agent was thinking, and
+    // what they approved must not be replaced.
+    const { data: saved, error } = await supabase
       .from("panel_submissions")
       .update({
         metadata: { ...meta, draft: toolCall.draft },
         kind: toolCall.draft.kind,
       })
-      .eq("id", submissionId);
+      .eq("id", submissionId)
+      .eq("product_key", key.productKey)
+      .in("status", OPEN_STATUSES)
+      .select("id")
+      .maybeSingle();
+    if (error || !saved) return notSaved(error, req);
   }
 
   const res: NextTurnResponse = {

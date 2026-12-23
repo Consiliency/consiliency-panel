@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useReducer, useState } from "react";
 import { captureScreenshot, blobToDataUrl } from "@consiliency/panel-core";
 import { usePanelContext } from "../PanelProvider";
 import { AnnotationEditor } from "./AnnotationEditor";
@@ -11,14 +11,13 @@ interface ScreenshotCaptureProps {
 export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
   const { sdk, panelElementRef } = usePanelContext();
   const [capturing, setCapturing] = useState(false);
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
-  // Restored from the conversation, so a capture can still be removed after this component remounts
-  // (panel reopened, session switched). While commenting, the capture is already published.
-  const [capture, setCapture] = useState<{ url: string; thumbnail: string } | null>(() => {
-    const { screenshotUrl, phase } = sdk.conversation.state;
-    return screenshotUrl && phase !== "commenting" ? { url: screenshotUrl, thumbnail: screenshotUrl } : null;
-  });
-  const [pendingPanelBlob, setPendingPanelBlob] = useState<Blob | null>(null);
+  const [pending, setPending] = useState<{ dataUrl: string; panel?: Blob } | null>(null);
+  const [thumbnail, setThumbnail] = useState<{ url: string; src: string } | null>(null);
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  // Read from the conversation, not kept here: this component remounts (panel reopened, session
+  // switched) while a capture is attached or uploading. While commenting, the old one is published.
+  const { screenshotUrl, phase } = sdk.conversation.state;
+  const captureUrl = phase !== "commenting" || thumbnail?.url === screenshotUrl ? screenshotUrl : undefined;
   const [error, setError] = useState<string | null>(null);
 
   const handleCapture = async () => {
@@ -26,9 +25,7 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
     setError(null);
     try {
       const { page, panel } = await captureScreenshot({ panelEl: panelElementRef?.current ?? null });
-      setPendingPanelBlob(panel ?? null);
-      const url = await blobToDataUrl(page);
-      setDataUrl(url);
+      setPending({ dataUrl: await blobToDataUrl(page), panel });
     } catch {
       setError("Screenshot capture failed");
     } finally {
@@ -36,25 +33,43 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
     }
   };
 
+  /** Remove the page capture and the panel capture that was taken with it. */
+  const removeCapture = () => {
+    if (!captureUrl) return;
+    const attachments = sdk.conversation.state.attachmentUrls ?? [];
+    const page = attachments.find((ref) => ref.url === captureUrl);
+    const panelName = page?.name.replace("screenshot-page-", "screenshot-panel-");
+    for (const ref of attachments) {
+      if (ref.type === "screenshot" && ref.name === panelName) sdk.conversation.removeAttachment(ref.url);
+    }
+    sdk.conversation.removeAttachment(captureUrl);
+    rerender();
+  };
+
   const handleAnnotationDone = async (blob: Blob) => {
-    setDataUrl(null);
+    const panel = pending?.panel;
+    setPending(null);
     setError(null);
+    // One capture at a time: this one replaces an attached one and any that is still uploading.
+    removeCapture();
+    const token = sdk.conversation.beginCapture();
     const ts = Date.now();
     const pageName = `screenshot-page-${ts}.png`;
     try {
       const url = await sdk.client.uploadAttachment(blob, pageName);
+      if (!sdk.conversation.isCurrentCapture(token)) return;
       sdk.conversation.setScreenshotUrl(url);
       sdk.conversation.addAttachment({ url, type: "screenshot", name: pageName, screenshotKind: "page" });
       // Create object URL just for thumbnail display
-      setCapture({ url, thumbnail: URL.createObjectURL(blob) });
+      setThumbnail({ url, src: URL.createObjectURL(blob) });
       onCaptured(url);
 
       // Upload the panel capture in the background as a second attachment so
       // the routing agent can distinguish host-app bugs from panel-widget bugs.
-      if (pendingPanelBlob) {
+      if (panel) {
         const panelName = `screenshot-panel-${ts}.png`;
         try {
-          const panelUrl = await sdk.client.uploadAttachment(pendingPanelBlob, panelName);
+          const panelUrl = await sdk.client.uploadAttachment(panel, panelName);
           // Removed (or another session opened) while this was uploading: drop it too.
           if (!sdk.conversation.state.attachmentUrls?.some((ref) => ref.url === url)) return;
           sdk.conversation.addAttachment({ url: panelUrl, type: "screenshot", name: panelName, screenshotKind: "panel" });
@@ -63,32 +78,17 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
         }
       }
     } catch {
-      setError("Upload failed");
-    } finally {
-      setPendingPanelBlob(null);
+      if (sdk.conversation.isCurrentCapture(token)) setError("Upload failed");
     }
-  };
-
-  /** Remove the page capture and the panel capture that was taken with it. */
-  const handleRemove = () => {
-    if (!capture) return;
-    const attachments = sdk.conversation.state.attachmentUrls ?? [];
-    const page = attachments.find((ref) => ref.url === capture.url);
-    const panelName = page?.name.replace("screenshot-page-", "screenshot-panel-");
-    for (const ref of attachments) {
-      if (ref.type === "screenshot" && ref.name === panelName) sdk.conversation.removeAttachment(ref.url);
-    }
-    sdk.conversation.removeAttachment(capture.url);
-    setCapture(null);
   };
 
   return (
     <>
-      {dataUrl && (
+      {pending && (
         <AnnotationEditor
-          imageDataUrl={dataUrl}
+          imageDataUrl={pending.dataUrl}
           onDone={handleAnnotationDone}
-          onCancel={() => setDataUrl(null)}
+          onCancel={() => setPending(null)}
         />
       )}
       {error && (
@@ -97,11 +97,11 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
           <button onClick={() => setError(null)} aria-label="Dismiss">×</button>
         </div>
       )}
-      {capture ? (
+      {captureUrl ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "0 0 8px" }}>
-          <img src={capture.thumbnail} alt="Screenshot" style={{ width: 48, height: 32, objectFit: "cover", borderRadius: 4, border: "1px solid var(--panel-border)" }} />
+          <img src={thumbnail?.url === captureUrl ? thumbnail.src : captureUrl} alt="Screenshot" style={{ width: 48, height: 32, objectFit: "cover", borderRadius: 4, border: "1px solid var(--panel-border)" }} />
           <button
-            onClick={handleRemove}
+            onClick={removeCapture}
             style={{ fontSize: 11, background: "none", border: "none", cursor: "pointer", color: "var(--panel-fg)", opacity: 0.6 }}
           >
             Remove
