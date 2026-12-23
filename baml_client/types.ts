@@ -113,30 +113,15 @@ export interface IssueLabel {
   
 }
 
-export interface IssueMarkers {
-  panel_source: string
-  panel_submission_id: string
-  panel_product_key: string
-  panel_target: string
-  panel_repo_decision: string
-  panel_intake_candidate: string
-  panel_screenshot_kinds: string
-  panel_summary_ref: string
-  panel_pipeline_hint: string
-  
-}
-
 export interface IssueOutput {
   plain_summary: string
   technical_details: string
   github_title: string
   issue_sections: IssueSections
   labels: string[]
-  issue_markers: IssueMarkers
   pipeline_handoff: PipelineHandoffOutput
   assignee?: string | null
   priority: string
-  fix_suggestion?: FixSuggestion | null
   
 }
 

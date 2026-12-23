@@ -28,6 +28,8 @@ export async function OPTIONS(req: Request) { return corsPreflight(req); }
 
 const MAX_TURN_CONTENT = 4000;
 const MAX_TRANSCRIPT_TURNS = 40;
+/** From this many user messages on, the turn is always a draft: no more questions. */
+const DRAFT_AFTER_USER_MESSAGES = 3;
 
 function sanitize(text: string): string {
   return scrubSecrets(
@@ -219,32 +221,47 @@ export async function POST(req: Request): Promise<Response> {
 
   const turns = sanitizeTurns(body.transcript ?? []);
 
-  // Backstop: if the model has failed to draft after 3+ user messages, force a
-  // more capable model that reliably follows structured output instructions.
-  const userMessageCount = turns.filter(t => t.role === "user").length;
-  const effectiveClient = userMessageCount >= 3 ? "ClaudeHaiku" : clientName;
-  if (effectiveClient !== clientName) {
-    console.warn(`[next-turn] Backstop: upgrading from ${clientName} to ${effectiveClient} after ${userMessageCount} user turns`);
-  }
+  const bamlTurns = turns.map((t) => ({
+    role: t.role,
+    content: t.content,
+    timestamp: t.timestamp,
+  }));
 
   let toolCall: ToolCall;
   try {
-    const out = await b.NextTurn(
-      toBamlFacts(updatedFacts),
-      turns.map((t) => ({
-        role: t.role,
-        content: t.content,
-        timestamp: t.timestamp,
-      })),
-      bamlMetadata,
-      appContext,
-      body.screenshotUrl ?? null,
-      updatedFacts.kind ?? null,
-      { client: effectiveClient },
-    );
-    toolCall = toToolCall(out as unknown as Parameters<typeof toToolCall>[0]);
+    if (userTurnCount >= DRAFT_AFTER_USER_MESSAGES) {
+      // DraftIssue can return nothing but a draft, so the limit does not depend on the model.
+      const { data: row } = await supabase
+        .from("panel_submissions")
+        .select("metadata")
+        .eq("id", submissionId)
+        .eq("product_key", key.productKey)
+        .single();
+      const priorDraft = (row?.metadata as { draft?: IssueDraft } | null)?.draft ?? null;
+      const draft = await b.DraftIssue(
+        toBamlFacts(updatedFacts),
+        bamlTurns,
+        bamlMetadata,
+        appContext,
+        body.screenshotUrl ?? null,
+        priorDraft,
+        { client: clientName },
+      );
+      toolCall = toToolCall({ type: priorDraft ? "revise_draft" : "draft_issue", draft });
+    } else {
+      const out = await b.NextTurn(
+        toBamlFacts(updatedFacts),
+        bamlTurns,
+        bamlMetadata,
+        appContext,
+        body.screenshotUrl ?? null,
+        updatedFacts.kind ?? null,
+        { client: clientName },
+      );
+      toolCall = toToolCall(out as unknown as Parameters<typeof toToolCall>[0]);
+    }
   } catch (err) {
-    console.error("[next-turn] NextTurn call failed:", err);
+    console.error("[next-turn] agent call failed:", err);
     return withCors(
       Response.json({ error: "Agent call failed" }, { status: 502 }),
       req,

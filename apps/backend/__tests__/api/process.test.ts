@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { PanelIssueTechnicalDetails } from "@consiliency/panel-types";
+import { PANEL_PIPELINE_MARKER_KEYS, type PanelIssueTechnicalDetails } from "@consiliency/panel-types";
 import { POST } from "../../app/v1/panel/process/[id]/route";
 
 vi.mock("../../lib/supabase", () => ({
@@ -18,6 +18,7 @@ vi.mock("baml_client", () => ({
     EnrichWithRepoContext: vi.fn(),
     FormatAsGitHubIssue: vi.fn(),
     RouteToRepo: vi.fn(),
+    SuggestFix: vi.fn(),
   },
 }));
 
@@ -88,17 +89,6 @@ const MOCK_ISSUE_OUTPUT = {
     linked_evidence: "- Screenshot: https://storage.example.com/page.png",
   },
   labels: ["bug", "priority:high"],
-  issue_markers: {
-    panel_source: "panel",
-    panel_submission_id: "placeholder",
-    panel_product_key: "placeholder",
-    panel_target: "host_app",
-    panel_repo_decision: "app",
-    panel_intake_candidate: "candidate",
-    panel_screenshot_kinds: "page",
-    panel_summary_ref: "dashboard-submit",
-    panel_pipeline_hint: "core workflow blocker",
-  },
   pipeline_handoff: {
     status: "candidate",
     pipeline_hint: "core workflow blocker",
@@ -111,7 +101,7 @@ const MOCK_ISSUE_OUTPUT = {
 };
 
 interface SupabaseMockOptions {
-  submission?: typeof MOCK_SUBMISSION;
+  submission?: Omit<typeof MOCK_SUBMISSION, "metadata"> & { metadata: Record<string, unknown> };
   idempotencyAcquired?: boolean;
   existingStatus?: "completed" | "processing";
   existingIssue?: {
@@ -382,7 +372,7 @@ describe("POST /v1/panel/process/[id]", () => {
     expect(createCall.body).toContain("- `panel_repo_decision`: app");
     expect(createCall.body).toContain("- `panel_intake_candidate`: candidate");
     expect(createCall.body).toContain("- `panel_screenshot_kinds`: page");
-    expect(createCall.body).toContain("- `panel_summary_ref`: dashboard-submit");
+    expect(createCall.body).toContain(`- \`panel_summary_ref\`: ${MOCK_ISSUE_OUTPUT.plain_summary}`);
     expect(createCall.body).toContain("- `panel_pipeline_hint`: core workflow blocker");
     expect(createCall.labels).toEqual(expect.arrayContaining([
       "source:panel",
@@ -439,11 +429,6 @@ describe("POST /v1/panel/process/[id]", () => {
         status: "deferred",
         pipeline_hint: "Needs human triage first",
         forwardable_metadata_summary: "Keep as issue metadata only for now.",
-      },
-      issue_markers: {
-        ...MOCK_ISSUE_OUTPUT.issue_markers,
-        panel_intake_candidate: "deferred",
-        panel_pipeline_hint: "Needs human triage first",
       },
     });
 
@@ -583,11 +568,6 @@ describe("POST /v1/panel/process/[id]", () => {
         ...MOCK_ISSUE_OUTPUT.issue_sections,
         routing: "This issue belongs in the panel widget repository.",
       },
-      issue_markers: {
-        ...MOCK_ISSUE_OUTPUT.issue_markers,
-        panel_target: "panel_widget",
-        panel_repo_decision: "panel",
-      },
     });
     vi.mocked(b.RouteToRepo).mockResolvedValue({
       target: "panel",
@@ -615,5 +595,96 @@ describe("POST /v1/panel/process/[id]", () => {
     expect(vi.mocked(b.RouteToRepo)).toHaveBeenCalledOnce();
     const [, , screenshotKinds] = vi.mocked(b.RouteToRepo).mock.calls[0];
     expect(screenshotKinds).toEqual(["page", "panel"]);
+  });
+
+  function setup(metadata: Record<string, unknown>, repoLabels: string[]) {
+    const supabase = makeSupabaseMock({
+      submission: { ...MOCK_SUBMISSION, tier: "team", metadata: { ...MOCK_SUBMISSION.metadata, ...metadata } },
+    });
+    vi.mocked(supabaseLib.getServiceSupabase).mockReturnValue(supabase.client);
+    vi.mocked(githubLib.parseRepo).mockImplementation((repo: string) => {
+      const [owner, name] = repo.split("/");
+      return { owner, repo: name };
+    });
+    const gh = makeGitHubMock();
+    // Pages like GitHub does.
+    gh.issues.listLabelsForRepo.mockImplementation(
+      async ({ page = 1, per_page = 30 }: { page?: number; per_page?: number }) => ({
+        data: repoLabels.slice((page - 1) * per_page, page * per_page).map((name) => ({ name, description: null, color: "fff" })),
+      }),
+    );
+    vi.mocked(githubLib.getGitHubClient).mockReturnValue(gh as never);
+    return { supabase, gh };
+  }
+
+  async function process(body?: unknown) {
+    return parseSSE(await POST(makeRequest("sub-abc", body), { params: Promise.resolve({ id: "sub-abc" }) }));
+  }
+
+  const APPROVED = {
+    title: "Export button does nothing",
+    body: "**Actual:** nothing happens\n\n## Routing\nmy own words",
+    severity: "blocker",
+    kind: "bug",
+  };
+
+  it("files the approved draft itself, without any issue-writing model call", async () => {
+    const { supabase, gh } = setup({ draft: APPROVED }, ["Bug", "priority:critical"]);
+    const b = await setupBamlMocks();
+
+    const events = await process();
+
+    for (const fn of [b.ClassifyIssue, b.EnrichWithRepoContext, b.SuggestFix, b.FormatAsGitHubIssue, b.RouteToRepo]) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+    const created = gh.createMock.mock.calls[0][0] as { title: string; body: string; labels: string[] };
+    expect(created.title).toBe(APPROVED.title);
+    expect(created.body).toContain("- Kind: bug\n- Severity: blocker\n\n**Actual:** nothing happens");
+    expect(created.body).toContain("### Routing\nmy own words");
+    expect(created.body.match(/^## .*$/gm)).toEqual([
+      "## Summary",
+      "## User-approved details",
+      "## Environment",
+      "## Routing",
+      "## Pipeline intake handoff",
+      "## Linked evidence",
+    ]);
+    expect(created.labels).toEqual([
+      "Bug", "priority:critical",
+      "source:panel", "target:host_app", "pipeline-intake:candidate", "target:pipeline_intake",
+    ]);
+    const saved = supabase.insertIssue.mock.calls[0][0] as { technical_details: PanelIssueTechnicalDetails };
+    expect(saved.technical_details.priority).toBe("critical");
+    expect(Object.keys(saved.technical_details.issueMarkers).sort()).toEqual([...PANEL_PIPELINE_MARKER_KEYS].sort());
+    expect(events.at(-1)).toMatchObject({ type: "completed", title: APPROVED.title, plainSummary: APPROVED.title });
+  });
+
+  it("still routes an approved draft when panelRepo is configured", async () => {
+    const { gh } = setup({ draft: APPROVED }, []);
+    const b = await setupBamlMocks();
+    vi.mocked(b.RouteToRepo).mockResolvedValue({ target: "panel", reasoning: "widget", confidence: "high" });
+
+    await process({ repo: APP_REPO, panelRepo: PANEL_REPO });
+
+    expect(gh.createMock.mock.calls[0][0]).toMatchObject({ repo: "consiliency-panel", title: APPROVED.title });
+    expect(b.FormatAsGitHubIssue).not.toHaveBeenCalled();
+  });
+
+  it("drops labels the model made up and labels the route owns", async () => {
+    // The contract labels exist in the repo once one issue was filed.
+    const filler = Array.from({ length: 120 }, (_, i) => `area-${i}`);
+    const { gh } = setup({}, [...filler, "bug", "pipeline-intake:deferred", "target:panel_widget"]);
+    const b = await setupBamlMocks({
+      labels: ["gpt-5-nano", "api-backend-bug", "BUG", "area-119", "pipeline-intake:deferred", "target:panel_widget"],
+    });
+
+    await process();
+
+    expect(b.FormatAsGitHubIssue).toHaveBeenCalledOnce();
+    const { labels } = gh.createMock.mock.calls[0][0] as { labels: string[] };
+    expect(labels).toEqual([
+      "bug", "area-119",
+      "source:panel", "target:host_app", "pipeline-intake:candidate", "target:pipeline_intake",
+    ]);
   });
 });

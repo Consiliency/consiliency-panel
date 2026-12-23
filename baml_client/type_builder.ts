@@ -43,9 +43,7 @@ export default class TypeBuilder {
     
     IssueLabel: ClassViewer<'IssueLabel', "name" | "reason">;
     
-    IssueMarkers: ClassViewer<'IssueMarkers', "panel_source" | "panel_submission_id" | "panel_product_key" | "panel_target" | "panel_repo_decision" | "panel_intake_candidate" | "panel_screenshot_kinds" | "panel_summary_ref" | "panel_pipeline_hint">;
-    
-    IssueOutput: ClassViewer<'IssueOutput', "plain_summary" | "technical_details" | "github_title" | "issue_sections" | "labels" | "issue_markers" | "pipeline_handoff" | "assignee" | "priority" | "fix_suggestion">;
+    IssueOutput: ClassViewer<'IssueOutput', "plain_summary" | "technical_details" | "github_title" | "issue_sections" | "labels" | "pipeline_handoff" | "assignee" | "priority">;
     
     IssueSections: ClassViewer<'IssueSections', "summary" | "user_approved_details" | "environment" | "routing" | "pipeline_intake_handoff" | "linked_evidence">;
     
@@ -80,7 +78,7 @@ export default class TypeBuilder {
     constructor() {
         this.tb = new _TypeBuilder({
           classes: new Set([
-            "AttachmentRef","ConversationTurn","FixSuggestion","IssueClassification","IssueDraftIn","IssueDraftOut","IssueInput","IssueLabel","IssueMarkers","IssueOutput","IssueSections","KnownFactsInput","NavigationEntry","OnTopicResult","PipelineHandoffOutput","PreSubmitResult","RepoContext","RepoEnrichment","RepoIssue","RepoLabel","RoutingDecision","SubmissionMetadata","ToolCallOut","Viewport",
+            "AttachmentRef","ConversationTurn","FixSuggestion","IssueClassification","IssueDraftIn","IssueDraftOut","IssueInput","IssueLabel","IssueOutput","IssueSections","KnownFactsInput","NavigationEntry","OnTopicResult","PipelineHandoffOutput","PreSubmitResult","RepoContext","RepoEnrichment","RepoIssue","RepoLabel","RoutingDecision","SubmissionMetadata","ToolCallOut","Viewport",
           ]),
           enums: new Set([
             
@@ -120,12 +118,8 @@ export default class TypeBuilder {
           "name","reason",
         ]);
         
-        this.IssueMarkers = this.tb.classViewer("IssueMarkers", [
-          "panel_source","panel_submission_id","panel_product_key","panel_target","panel_repo_decision","panel_intake_candidate","panel_screenshot_kinds","panel_summary_ref","panel_pipeline_hint",
-        ]);
-        
         this.IssueOutput = this.tb.classViewer("IssueOutput", [
-          "plain_summary","technical_details","github_title","issue_sections","labels","issue_markers","pipeline_handoff","assignee","priority","fix_suggestion",
+          "plain_summary","technical_details","github_title","issue_sections","labels","pipeline_handoff","assignee","priority",
         ]);
         
         this.IssueSections = this.tb.classViewer("IssueSections", [

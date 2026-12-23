@@ -14,7 +14,7 @@ function ClassifyIssue(input: IssueInput) -> IssueClassification {
     {% if input.repo_context and input.repo_context.labels %}
     Available labels in this repo:
     {% for label in input.repo_context.labels %}
-    - {{ label.name }}{% if label.description %}: {{ label.description }}{% endif %}
+    - {{ label.name }}{{ ": " ~ label.description if label.description else "" }}
     {% endfor %}
     {% endif %}
 

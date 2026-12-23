@@ -148,7 +148,9 @@ The panel resolves a trust tier from the caller's API key + GitHub login:
 
 ## BAML Customization
 
-The issue pipeline (`ClassifyIssue → EnrichWithRepoContext → FormatAsGitHubIssue`) lives in `baml_src/`. Edit the prompts there and regenerate:
+An issue is built from the draft the user approved, by code (`apps/backend/lib/approved-draft.ts`): title, body, kind and severity are filed as approved, and no model rewrites them.
+
+Only a submission without an approved draft (the legacy scripted flow) goes through the LLM pipeline (`ClassifyIssue → EnrichWithRepoContext → SuggestFix → FormatAsGitHubIssue`) in `baml_src/`. On both paths, a proposed label is applied only if the target repo already has it; the `source:`, `target:` and `pipeline-intake:` labels are set by code. Edit the prompts and regenerate:
 
 ```bash
 baml-cli generate
