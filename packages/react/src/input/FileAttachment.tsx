@@ -29,6 +29,7 @@ export function FileAttachment({ onUploaded }: FileAttachmentProps) {
       return;
     }
 
+    const { generation } = sdk.conversation;
     setUploading(true);
     setError(null);
     try {
@@ -46,6 +47,8 @@ export function FileAttachment({ onUploaded }: FileAttachmentProps) {
       }
 
       const url = await sdk.client.uploadAttachment(blob, file.name);
+      // Another conversation was opened while this was uploading: the file does not belong to it.
+      if (generation !== sdk.conversation.generation) return;
       sdk.conversation.addAttachment({ url, type: "file", name: file.name });
       onUploaded(url, file.name);
     } catch {

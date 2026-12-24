@@ -77,6 +77,16 @@ describe("PanelApiClient", () => {
     });
   });
 
+  // The panel decides from these whether a submission was refused or may have been accepted.
+  it("submit() and patchDraft() report the status, and patchDraft() the stored version", async () => {
+    const draft = { title: "T", body: "B", severity: "low" as const, kind: "bug" as const };
+    fetchSpy.mockImplementation(async () => new Response("{}", { status: 409 }));
+    await expect(client.submit(VALID_PAYLOAD)).rejects.toMatchObject({ status: 409 });
+    await expect(client.patchDraft("sub-1", draft)).rejects.toMatchObject({ status: 409 });
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, version: "v1" }), { status: 200 }));
+    expect(await client.patchDraft("sub-1", draft)).toBe("v1");
+  });
+
   describe("streamProcess()", () => {
     function makeSseResponse(events: object[]): Response {
       const body = events

@@ -4,6 +4,7 @@ import { getServiceSupabase } from "@/lib/supabase";
 import type { IssueDraft, SubmissionPayload } from "@consiliency/panel-types";
 import { corsPreflight, withCors } from "@/lib/cors";
 import { DEFAULT_MODEL_ID, isBetaModelSelectionEnabled } from "@/lib/model-catalog";
+import { getDraftVersion, OPEN_STATUSES } from "@/lib/submission-draft";
 
 export async function OPTIONS(req: Request) { return corsPreflight(req); }
 
@@ -26,7 +27,7 @@ export async function POST(req: Request): Promise<Response> {
   if (body.useDraft && body.submissionId) {
     const { data: row } = await supabase
       .from("panel_submissions")
-      .select("id, metadata, product_key, tier")
+      .select("id, metadata, product_key, tier, status")
       .eq("id", body.submissionId)
       .single();
 
@@ -45,6 +46,15 @@ export async function POST(req: Request): Promise<Response> {
         req,
       );
     }
+
+    const conflict = () => withCors(
+      Response.json({ error: "The draft was changed or already submitted" }, { status: 409 }),
+      req,
+    );
+    // Panels built before draft versions send none. They are still held to the draft read here.
+    const version = getDraftVersion(meta);
+    if (!OPEN_STATUSES.includes(row.status as string)) return conflict();
+    if (body.draftVersion !== undefined && body.draftVersion !== version) return conflict();
 
     // Pre-submit sanity check (skippable via confirmBypass)
     if (!body.confirmBypass) {
@@ -74,15 +84,37 @@ export async function POST(req: Request): Promise<Response> {
       }
     }
 
-    await supabase
+    // The row holds the attachments of the last chat turn. The client's list is newer: a capture the
+    // user removed since then must not be published.
+    const attachments = Array.isArray(body.attachmentUrls)
+      ? { attachment_urls: body.attachmentUrls, screenshot_url: body.screenshotUrl || null }
+      : {};
+
+    // Both conditions are part of the write: the readiness check above takes seconds, and in that time
+    // the agent may store another draft or a second panel may submit this one.
+    const queue = supabase
       .from("panel_submissions")
       .update({
         status: "pending",
+        ...attachments,
         selected_model_id: isBetaModelSelectionEnabled()
           ? body.selectedModelId ?? DEFAULT_MODEL_ID
           : DEFAULT_MODEL_ID,
       })
-      .eq("id", body.submissionId);
+      .eq("id", body.submissionId)
+      .in("status", OPEN_STATUSES);
+    const { data: queued, error: queueError } = await (version === null
+      ? queue.is("metadata->>draft_version", null)
+      : queue.eq("metadata->>draft_version", version)
+    )
+      .select("id")
+      .maybeSingle();
+
+    if (queueError) {
+      console.error("[submit] update failed:", queueError);
+      return withCors(Response.json({ error: "Failed to record submission" }, { status: 500 }), req);
+    }
+    if (!queued) return conflict();
 
     return withCors(Response.json({ id: body.submissionId }, { status: 202 }), req);
   }

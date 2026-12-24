@@ -119,6 +119,18 @@ describe("ConversationEngine (scripted)", () => {
     expect(engine.state.attachmentUrls?.[1].type).toBe("file");
   });
 
+  it("removeAttachment() forgets the attachment and its preview, and nothing else", () => {
+    engine.addAttachment({ url: "https://example.com/a.png", type: "screenshot", name: "a.png" });
+    engine.addAttachment({ url: "https://example.com/b.pdf", type: "file", name: "b.pdf" });
+    engine.setScreenshotUrl("https://example.com/a.png");
+    engine.removeAttachment("https://example.com/b.pdf");
+    expect(engine.state.screenshotUrl).toBe("https://example.com/a.png");
+    engine.removeAttachment("https://example.com/a.png");
+    expect(engine.state.screenshotUrl).toBeUndefined();
+    // An empty list, not undefined: the backend must be told that nothing is left.
+    expect(engine.state.attachmentUrls).toEqual([]);
+  });
+
   it("getPreview() surfaces screenshotUrl and attachmentUrls", async () => {
     await engine.start("feedback");
     for (let i = 0; i < SCRIPTED_FEEDBACK.questions.length; i++) {
@@ -162,6 +174,29 @@ describe("ConversationEngine (agentic)", () => {
   function response(toolCall: ToolCall, submissionId: string | null = "sub-1"): NextTurnResponse {
     return { submissionId, toolCall, knownFacts: {} };
   }
+
+  it("an answer that arrives after another session was opened does not change that session", async () => {
+    let answer!: (res: NextTurnResponse) => void;
+    const { engine } = makeAgenticEngine(() => new Promise((resolve) => { answer = resolve; }));
+    await engine.start("feedback");
+    engine.setSubmissionId("sub-a");
+    const turn = engine.respond("feedback", "shorter");
+    expect(engine.isTurnPending()).toBe(true);
+    const a = engine.getCurrentSessionId();
+
+    engine.newSession();
+    expect(engine.isTurnPending()).toBe(false);
+    engine.switchToSession(a);
+    expect(engine.isTurnPending()).toBe(true);
+    engine.newSession();
+
+    const draft = { title: "A", body: "a", severity: "low" as const, kind: "bug" as const };
+    answer({ submissionId: "sub-a", toolCall: { type: "revise_draft", draft }, knownFacts: {} });
+    await turn;
+    expect(engine.state).toEqual({ turns: [], phase: "greeting", questionIndex: 0 });
+    engine.switchToSession(a);
+    expect(engine.isTurnPending()).toBe(false);
+  });
 
   it("ask_follow_up appends an agent turn with kind=agent", async () => {
     const { engine } = makeAgenticEngine(async () =>

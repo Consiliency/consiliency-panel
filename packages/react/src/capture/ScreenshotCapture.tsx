@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useReducer, useState } from "react";
 import { captureScreenshot, blobToDataUrl } from "@consiliency/panel-core";
 import { usePanelContext } from "../PanelProvider";
 import { AnnotationEditor } from "./AnnotationEditor";
@@ -11,9 +11,16 @@ interface ScreenshotCaptureProps {
 export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
   const { sdk, panelElementRef } = usePanelContext();
   const [capturing, setCapturing] = useState(false);
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
-  const [thumbnail, setThumbnail] = useState<string | null>(null);
-  const [pendingPanelBlob, setPendingPanelBlob] = useState<Blob | null>(null);
+  const [pending, setPending] = useState<{ dataUrl: string; panel?: Blob } | null>(null);
+  const [thumbnail, setThumbnail] = useState<{ url: string; src: string } | null>(null);
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  // Read from the conversation, not kept here: this component remounts (panel reopened, session
+  // switched) while a capture is attached or uploading. While commenting, the old one is published.
+  const getCaptureUrl = () => {
+    const { screenshotUrl, phase } = sdk.conversation.state;
+    return phase !== "commenting" || thumbnail?.url === screenshotUrl ? screenshotUrl : undefined;
+  };
+  const captureUrl = getCaptureUrl();
   const [error, setError] = useState<string | null>(null);
 
   const handleCapture = async () => {
@@ -21,9 +28,7 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
     setError(null);
     try {
       const { page, panel } = await captureScreenshot({ panelEl: panelElementRef?.current ?? null });
-      setPendingPanelBlob(panel ?? null);
-      const url = await blobToDataUrl(page);
-      setDataUrl(url);
+      setPending({ dataUrl: await blobToDataUrl(page), panel });
     } catch {
       setError("Screenshot capture failed");
     } finally {
@@ -31,44 +36,64 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
     }
   };
 
+  /** Remove the page capture and the panel capture that was taken with it. */
+  const removeCapture = () => {
+    // Asked again: an upload started before a remount can land without rendering this component.
+    const captureUrl = getCaptureUrl();
+    if (!captureUrl) return;
+    const attachments = sdk.conversation.state.attachmentUrls ?? [];
+    const page = attachments.find((ref) => ref.url === captureUrl);
+    const panelName = page?.name.replace("screenshot-page-", "screenshot-panel-");
+    for (const ref of attachments) {
+      if (ref.type === "screenshot" && ref.name === panelName) sdk.conversation.removeAttachment(ref.url);
+    }
+    sdk.conversation.removeAttachment(captureUrl);
+    rerender();
+  };
+
   const handleAnnotationDone = async (blob: Blob) => {
-    setDataUrl(null);
+    const panel = pending?.panel;
+    setPending(null);
     setError(null);
+    // One capture at a time: this one replaces an attached one and any that is still uploading.
+    removeCapture();
+    const token = sdk.conversation.beginCapture();
     const ts = Date.now();
     const pageName = `screenshot-page-${ts}.png`;
     try {
       const url = await sdk.client.uploadAttachment(blob, pageName);
+      if (!sdk.conversation.isCurrentCapture(token)) return;
       sdk.conversation.setScreenshotUrl(url);
       sdk.conversation.addAttachment({ url, type: "screenshot", name: pageName, screenshotKind: "page" });
       // Create object URL just for thumbnail display
-      setThumbnail(URL.createObjectURL(blob));
+      setThumbnail({ url, src: URL.createObjectURL(blob) });
       onCaptured(url);
 
       // Upload the panel capture in the background as a second attachment so
       // the routing agent can distinguish host-app bugs from panel-widget bugs.
-      if (pendingPanelBlob) {
+      if (panel) {
         const panelName = `screenshot-panel-${ts}.png`;
         try {
-          const panelUrl = await sdk.client.uploadAttachment(pendingPanelBlob, panelName);
+          const panelUrl = await sdk.client.uploadAttachment(panel, panelName);
+          // Removed (or another session opened) while this was uploading: drop it too.
+          if (!sdk.conversation.state.attachmentUrls?.some((ref) => ref.url === url)) return;
           sdk.conversation.addAttachment({ url: panelUrl, type: "screenshot", name: panelName, screenshotKind: "panel" });
         } catch {
           /* panel upload failed — page screenshot still goes through */
         }
       }
     } catch {
-      setError("Upload failed");
-    } finally {
-      setPendingPanelBlob(null);
+      if (sdk.conversation.isCurrentCapture(token)) setError("Upload failed");
     }
   };
 
   return (
     <>
-      {dataUrl && (
+      {pending && (
         <AnnotationEditor
-          imageDataUrl={dataUrl}
+          imageDataUrl={pending.dataUrl}
           onDone={handleAnnotationDone}
-          onCancel={() => setDataUrl(null)}
+          onCancel={() => setPending(null)}
         />
       )}
       {error && (
@@ -77,11 +102,11 @@ export function ScreenshotCapture({ onCaptured }: ScreenshotCaptureProps) {
           <button onClick={() => setError(null)} aria-label="Dismiss">×</button>
         </div>
       )}
-      {thumbnail ? (
+      {captureUrl ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "0 0 8px" }}>
-          <img src={thumbnail} alt="Screenshot" style={{ width: 48, height: 32, objectFit: "cover", borderRadius: 4, border: "1px solid var(--panel-border)" }} />
+          <img src={thumbnail?.url === captureUrl ? thumbnail.src : captureUrl} alt="Screenshot" style={{ width: 48, height: 32, objectFit: "cover", borderRadius: 4, border: "1px solid var(--panel-border)" }} />
           <button
-            onClick={() => { setThumbnail(null); sdk.conversation.setScreenshotUrl(""); }}
+            onClick={removeCapture}
             style={{ fontSize: 11, background: "none", border: "none", cursor: "pointer", color: "var(--panel-fg)", opacity: 0.6 }}
           >
             Remove

@@ -31,6 +31,13 @@ export class ConversationEngine {
   private savedSessions: SavedSession[] = [];
   private currentSessionId: string = makeSessionId();
   private currentModeId: ModeId | null = null;
+  private pendingTurns = new Set<{ submissionId: string | undefined }>();
+  private submitting = new Set<string>();
+  private queuedDrafts = new Map<string, IssueDraft>();
+  private captureToken = 0;
+
+  /** Changes whenever `state` becomes another conversation. Late results of the old one are dropped. */
+  generation = 0;
 
   state: ConversationState = {
     turns: [],
@@ -70,6 +77,56 @@ export class ConversationEngine {
     this.state = {
       ...this.state,
       attachmentUrls: [...(this.state.attachmentUrls ?? []), ref],
+    };
+  }
+
+  /** Start a page capture upload. It supersedes any earlier one that is still running. */
+  beginCapture(): number {
+    return ++this.captureToken;
+  }
+
+  /** False once a newer capture was started or the conversation was replaced. */
+  isCurrentCapture(token: number): boolean {
+    return token === this.captureToken;
+  }
+
+  /** The agent is still answering, so the stored draft may be about to change. */
+  isTurnPending(): boolean {
+    return [...this.pendingTurns].some((turn) => turn.submissionId === this.state.submissionId);
+  }
+
+  /** This conversation's draft is being submitted, possibly by a panel that was closed since. */
+  isSubmitting(): boolean {
+    return this.state.submissionId !== undefined && this.submitting.has(this.state.submissionId);
+  }
+
+  /** Marks the submission as in flight until the returned function is called. */
+  beginSubmission(submissionId: string): () => void {
+    this.submitting.add(submissionId);
+    return () => void this.submitting.delete(submissionId);
+  }
+
+  /** The backend accepted this draft, or may have: its answer was lost. */
+  markQueued(submissionId: string, draft: IssueDraft): void {
+    this.queuedDrafts.set(submissionId, draft);
+  }
+
+  /** If the submission is closed, it is this very draft that was accepted, so it only has to be processed. */
+  isQueued(submissionId: string, draft: IssueDraft): boolean {
+    return this.queuedDrafts.get(submissionId) === draft;
+  }
+
+  private replaceConversation(): void {
+    this.generation++;
+    this.captureToken++;
+  }
+
+  /** Forget an attachment, so that it is neither sent nor published. */
+  removeAttachment(url: string): void {
+    this.state = {
+      ...this.state,
+      attachmentUrls: this.state.attachmentUrls?.filter((ref) => ref.url !== url),
+      screenshotUrl: this.state.screenshotUrl === url ? undefined : this.state.screenshotUrl,
     };
   }
 
@@ -146,6 +203,9 @@ export class ConversationEngine {
     if (!this.context) throw new Error("ConversationEngine: context not set");
     if (!this.metadata) throw new Error("ConversationEngine: metadata not set");
 
+    const { generation } = this;
+    const pending = { submissionId: this.state.submissionId };
+    this.pendingTurns.add(pending);
     const res = await this.client.nextTurn({
       submissionId: this.state.submissionId,
       userText,
@@ -159,7 +219,12 @@ export class ConversationEngine {
       navigationBreadcrumb: this.context.navigationBreadcrumb,
       componentHint: this.context.componentHint,
       githubLogin: this.context.githubLogin,
-    });
+    }).finally(() => this.pendingTurns.delete(pending));
+
+    if (generation !== this.generation) {
+      // Another conversation is open now: this answer must not touch its draft or submission id.
+      return { role: "assistant", content: "", timestamp: new Date().toISOString(), kind: "agent" };
+    }
 
     if (res.submissionId) {
       this.state = { ...this.state, submissionId: res.submissionId };
@@ -238,11 +303,13 @@ export class ConversationEngine {
     this.state = { ...this.state, draft };
   }
 
-  async patchDraft(draft: IssueDraft): Promise<void> {
+  /** Returns the stored version, which the submission has to name. */
+  async patchDraft(draft: IssueDraft): Promise<string | undefined> {
     if (!this.client) throw new Error("ConversationEngine: client not set");
     if (!this.state.submissionId) throw new Error("ConversationEngine: no submissionId to patch");
-    await this.client.patchDraft(this.state.submissionId, draft);
+    // Before the request: afterwards another conversation may be open, or the user may have typed on.
     this.updateDraft(draft);
+    return this.client.patchDraft(this.state.submissionId, draft);
   }
 
   getKnownFacts(): KnownFacts | undefined {
@@ -267,13 +334,21 @@ export class ConversationEngine {
     };
   }
 
-  markSubmitted(issueUrl?: string, issueNumber?: number): void {
-    this.state = {
-      ...this.state,
+  /** Marks the conversation the submission belongs to, which may be a saved one by now. */
+  markSubmitted(issueUrl?: string, issueNumber?: number, submissionId = this.state.submissionId): void {
+    const mark = (state: ConversationState): ConversationState => ({
+      ...state,
       phase: "submitted",
-      issueUrl: issueUrl ?? this.state.issueUrl,
-      issueNumber: issueNumber ?? this.state.issueNumber,
-    };
+      issueUrl: issueUrl ?? state.issueUrl,
+      issueNumber: issueNumber ?? state.issueNumber,
+    });
+    if (submissionId === this.state.submissionId) {
+      this.state = mark(this.state);
+      return;
+    }
+    this.savedSessions = this.savedSessions.map((session) =>
+      session.state.submissionId === submissionId ? { ...session, state: mark(session.state) } : session,
+    );
   }
 
   async startCommentSession(issueNumber: number, issueUrl: string, issueBody: string): Promise<void> {
@@ -355,6 +430,7 @@ export class ConversationEngine {
   }
 
   reset(): void {
+    this.replaceConversation();
     this.state = {
       turns: [],
       phase: "greeting",
@@ -389,6 +465,7 @@ export class ConversationEngine {
     this.savedSessions = this.savedSessions.filter((s) => s.id !== id);
     this.currentSessionId = target.id;
     this.currentModeId = target.modeId;
+    this.replaceConversation();
     this.state = { ...target.state };
     return target.id;
   }

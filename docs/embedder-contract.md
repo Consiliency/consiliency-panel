@@ -95,13 +95,13 @@ or Portal admin authority.
 
 ## Agentic feedback flow (beta)
 
-The `feedback` mode is now agentic: after a single opener question, an LLM drives the conversation via `POST /v1/panel/next-turn`, emits structured tool calls (`ask_follow_up`, `clarify_intent`, `refuse_off_topic`, `draft_issue`, `revise_draft`), and produces an editable draft in-chat. The user reviews/edits the draft and submits explicitly; a cheap `IsReadyToSubmit` sanity check runs before the real GitHub issue is filed and returns `422 { reason, requiresConfirm: true }` on obviously-thin drafts (user can bypass with `confirmBypass: true`).
+The `feedback` mode is now agentic: after a single opener question, an LLM drives the conversation via `POST /v1/panel/next-turn`, emits structured tool calls (`ask_follow_up`, `clarify_intent`, `refuse_off_topic`, `draft_issue`, `revise_draft`), and produces an editable draft in-chat. From the third user message on, the turn is always a draft: the backend calls a function that can return nothing else. The user reviews/edits the draft and submits explicitly; a cheap `IsReadyToSubmit` sanity check runs before the real GitHub issue is filed and returns `422 { reason, requiresConfirm: true }` on obviously-thin drafts (user can bypass with `confirmBypass: true`). Only the draft the user approved can be filed: `PATCH /v1/panel/draft/[id]` returns its `version`, the client sends that as `draftVersion`, and submit returns `409` if the stored draft has changed since or the submission was already accepted. After that, draft changes return `409` too, unless filing failed.
 
 After submission, the panel offers a **Request changes** action that starts a comment-drafting loop (`POST /v1/panel/comment-next-turn`). The drafted comment is only posted to GitHub via `POST /v1/panel/comment` after explicit user approval — the agent never writes to GitHub on its own.
 
 ### Beta model picker
 
-While `betaModelSelection` is enabled, the panel renders a model dropdown above the mode tabs with five multimodal options (GPT-5 Nano default, Claude Haiku 4.5, Gemini 3.1 Flash-Lite, Gemma 3 27B, Kimi-VL). The selected model drives the conversation and topic-check agents only — the post-submit classify/enrich/fix/format/route pipeline continues to use fixed clients.
+While `betaModelSelection` is enabled, the panel renders a model dropdown above the mode tabs with five multimodal options (GPT-5 Nano default, Claude Haiku 4.5, Gemini 3.1 Flash-Lite, Gemma 3 27B, Kimi-VL). The selected model drives the conversation and topic-check agents only — after submission, `RouteToRepo` (only when `panelRepo` is set) uses a fixed client, and so does the classify/enrich/fix/format pipeline of legacy submissions that have no approved draft.
 
 To hide the picker in production, either set `config.betaModelSelection = false` at the embedder or `PANEL_BETA_MODEL_SELECTION=false` on the backend.
 
@@ -169,7 +169,11 @@ The frozen label families are:
 - routing target: `target:host_app`, `target:panel_widget`, `target:pipeline_intake`
 - intake classification: `pipeline-intake:candidate`, `pipeline-intake:deferred`
 
-The frozen tracking-marker keys are:
+Any other label is applied only if it already exists in the target repo. For an
+approved draft, `bug` and `feature` are `pipeline-intake:candidate`; `feedback`
+and `other` are `pipeline-intake:deferred`.
+
+The frozen tracking-marker keys, all set by code, are:
 
 - `panel_source`
 - `panel_submission_id`
@@ -185,7 +189,7 @@ The frozen tracking-marker keys are:
 
 The only fields that may travel downstream as structured intake metadata are:
 
-- page URL
+- page URL (scheme, host and path only: query, fragment and credentials are removed, here and in the issue)
 - page title
 - submission timestamp
 - GitHub login

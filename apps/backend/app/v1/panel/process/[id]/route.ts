@@ -2,6 +2,9 @@ import { validateApiKey, unauthorized } from "@/lib/auth";
 import { getServiceSupabase } from "@/lib/supabase";
 import { getGitHubClient, parseRepo } from "@/lib/github";
 import { corsPreflight, withCors } from "@/lib/cors";
+import { buildIssueFromDraft, getApprovedDraft, type FormattedIssue } from "@/lib/approved-draft";
+import { keepRepoLabels } from "@/lib/issue-labels";
+import { sanitizePageUrl, sanitizeUrlsInText } from "@/lib/page-url";
 import { BamlValidationError } from "@boundaryml/baml";
 import {
   PANEL_PIPELINE_ISSUE_BODY_SECTIONS,
@@ -20,6 +23,23 @@ import {
 export async function OPTIONS(req: Request) { return corsPreflight(req); }
 
 const MAX_TURN_CONTENT_LENGTH = 4000;
+const LABELS_PER_PAGE = 100;
+const MAX_LABEL_PAGES = 10;
+
+/** All labels of the repo: the label filter would drop a real label that was not listed. */
+async function listRepoLabels(
+  octokit: ReturnType<typeof getGitHubClient>,
+  owner: string,
+  repo: string,
+) {
+  const labels = [];
+  for (let page = 1; page <= MAX_LABEL_PAGES; page += 1) {
+    const { data } = await octokit.issues.listLabelsForRepo({ owner, repo, per_page: LABELS_PER_PAGE, page });
+    labels.push(...data);
+    if (data.length < LABELS_PER_PAGE) break;
+  }
+  return labels;
+}
 
 /**
  * Sanitize user-supplied transcript content before passing to BAML.
@@ -81,7 +101,7 @@ function summarizeNavigation(
   if (!navigation?.length) return undefined;
   return navigation
     .slice(0, 5)
-    .map((entry) => `${entry.title} (${entry.url})`)
+    .map((entry) => (entry.url ? `${entry.title} (${entry.url})` : entry.title))
     .join(" -> ");
 }
 
@@ -134,8 +154,22 @@ function buildForwardableMetadata(args: {
   };
 }
 
+/** Handoffs stored before URLs were sanitized still hold full ones. */
+function sanitizeStoredMetadata(
+  metadata: PanelPipelineForwardableMetadata,
+): PanelPipelineForwardableMetadata {
+  return {
+    ...metadata,
+    page_url: sanitizePageUrl(metadata.page_url),
+    ...(metadata.navigation_summary
+      ? { navigation_summary: sanitizeUrlsInText(metadata.navigation_summary) }
+      : {}),
+  };
+}
+
 function buildIssueLabels(args: {
   formatterLabels: string[];
+  repoLabels: string[];
   routingTarget: PanelRepoRoutingTarget;
   handoffStatus: PanelPipelineHandoff["status"];
 }): string[] {
@@ -151,7 +185,7 @@ function buildIssueLabels(args: {
     required.push("target:pipeline_intake");
   }
 
-  return Array.from(new Set([...args.formatterLabels, ...required]));
+  return Array.from(new Set([...keepRepoLabels(args.formatterLabels, args.repoLabels), ...required]));
 }
 
 function buildIssueMarkers(args: {
@@ -163,10 +197,8 @@ function buildIssueMarkers(args: {
   screenshotKinds: Array<"page" | "panel">;
   plainSummary: string;
   pipelineHint: string;
-  formatterMarkers: Record<string, string>;
 }): PanelIssueMarkerMap {
   return {
-    ...args.formatterMarkers,
     panel_source: "panel",
     panel_submission_id: args.submissionId,
     panel_product_key: args.productKey,
@@ -174,7 +206,7 @@ function buildIssueMarkers(args: {
     panel_repo_decision: args.repoDecision,
     panel_intake_candidate: args.handoffStatus,
     panel_screenshot_kinds: args.screenshotKinds.length > 0 ? args.screenshotKinds.join(",") : "none",
-    panel_summary_ref: args.formatterMarkers.panel_summary_ref || args.plainSummary,
+    panel_summary_ref: args.plainSummary.replace(/\s+/g, " ").trim(),
     panel_pipeline_hint: args.pipelineHint,
   };
 }
@@ -233,7 +265,7 @@ export async function POST(
                 handoffStatus: storedDetails.pipelineHandoff.status,
                 issueLabels: storedDetails.pipelineHandoff.issueLabels,
                 trackingMarkers: storedDetails.pipelineHandoff.trackingMarkers,
-                forwardableMetadata: storedDetails.pipelineHandoff.forwardableMetadata,
+                forwardableMetadata: sanitizeStoredMetadata(storedDetails.pipelineHandoff.forwardableMetadata),
                 pipelineHint: storedDetails.pipelineHandoff.pipelineHint,
               })));
             }
@@ -277,7 +309,9 @@ export async function POST(
         }
 
         const sub = submission as PanelSubmission;
-        const navigationBreadcrumb = (sub as any).navigation_breadcrumb as Array<{url: string; title: string; ts: string}> | null;
+        // URLs are cut to scheme, host and path here, before any model, issue or event sees them.
+        const navigationBreadcrumb = ((sub as any).navigation_breadcrumb as Array<{url: string; title: string; ts: string}> | null)
+          ?.map((entry) => ({ ...entry, url: sanitizePageUrl(entry.url) })) ?? null;
         const componentHint = (sub as any).component_hint as string | null;
         const attachmentUrls = (sub as any).attachment_urls as Array<{url: string; type: string; name: string}> | null;
         const consoleErrors = (sub as any).console_errors as string[] | null;
@@ -287,7 +321,12 @@ export async function POST(
         // Path: baml_client/ at repo root → 6 levels up from this route file
         const { b } = await import("baml_client");
 
-        const bamlMetadata = sub.metadata as SubmissionMetadata;
+        const storedMetadata = sub.metadata as SubmissionMetadata;
+        const bamlMetadata: SubmissionMetadata = {
+          ...storedMetadata,
+          url: sanitizePageUrl(storedMetadata.url),
+          referrer: sanitizePageUrl(storedMetadata.referrer),
+        };
         const screenshotKinds = getScreenshotKinds(attachmentUrls);
 
         // ── Routing: decide target repo ──────────────────────────────────────────
@@ -318,120 +357,111 @@ export async function POST(
         const { owner, repo } = parseRepo(targetRepo);
         const octokit = getGitHubClient(sub.tier as "guest" | "contractor" | "team");
 
-        const [{ data: labels }, { data: issues }] = await Promise.all([
-          octokit.issues.listLabelsForRepo({ owner, repo, per_page: 50 }),
-          octokit.issues.listForRepo({ owner, repo, state: "open", per_page: 20 }),
-        ]);
-
-        const repoContext = {
-          labels: labels.map((l) => ({ name: l.name, description: l.description ?? undefined, color: l.color })),
-          recentIssues: issues.map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url })),
-        };
-
-        send({ type: "progress", message: "Classifying issue…" });
-
-        let issueInput = {
-          transcript: sanitizeTranscript(sub.transcript as ConversationTurn[]),
-          metadata: bamlMetadata,
-          repo_context: repoContext,
-          tier: sub.tier,
-          console_errors: consoleErrors ?? undefined,
-          console_warnings: consoleWarnings ?? undefined,
-          // Map ts → timestamp to match BAML NavigationEntry schema
-          navigation_breadcrumb: navigationBreadcrumb
-            ? navigationBreadcrumb.map(e => ({ url: e.url, title: e.title, timestamp: e.ts }))
-            : undefined,
-          component_hint: componentHint ?? undefined,
-          attachment_urls: attachmentUrls ?? undefined,
-        };
-
-        const classification = await b.ClassifyIssue(issueInput);
-
-        send({ type: "progress", message: "Enriching with context…" });
-        const enrichment = await b.EnrichWithRepoContext(issueInput, classification);
-
-        // For team tier: fetch relevant file contents and run fix analysis
-        let fixSuggestion: { relevant_functions: string[]; root_cause: string; suggested_approach: string; code_hint?: string | null; confidence: string } | null = null;
-
-        if (sub.tier === "team" && enrichment.relevant_files.length > 0) {
-          send({ type: "progress", message: "Analysing source files…" });
-
-          const FILE_LIMIT = 5;
-          const CONTENT_LIMIT = 8000;
-          const filesToFetch = enrichment.relevant_files.slice(0, FILE_LIMIT);
-          const fileContents: Record<string, string> = {};
-
-          await Promise.allSettled(
-            filesToFetch.map(async (filePath) => {
-              try {
-                const { data } = await octokit.repos.getContent({ owner, repo, path: filePath });
-                if ("content" in data && typeof data.content === "string") {
-                  const decoded = Buffer.from(data.content, "base64").toString("utf8");
-                  fileContents[filePath] = decoded.slice(0, CONTENT_LIMIT);
-                }
-              } catch {
-                // file not found or not a file — skip silently
-              }
-            })
-          );
-
-          if (Object.keys(fileContents).length > 0) {
-            issueInput = {
-              ...issueInput,
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              repo_context: { ...repoContext, file_contents: fileContents } as any,
-            };
-            fixSuggestion = await b.SuggestFix(issueInput, classification, enrichment);
-          }
-        }
-
-        send({ type: "progress", message: "Formatting issue…" });
-        type FormattedIssue = {
-          github_title: string;
-          issue_sections: PanelIssueSections;
-          labels: string[];
-          issue_markers: {
-            panel_source: string;
-            panel_submission_id: string;
-            panel_product_key: string;
-            panel_target: string;
-            panel_repo_decision: string;
-            panel_intake_candidate: string;
-            panel_screenshot_kinds: string;
-            panel_summary_ref: string;
-            panel_pipeline_hint: string;
-          };
-          pipeline_handoff: {
-            status: PanelPipelineHandoff["status"];
-            pipeline_hint: string;
-            forwardable_metadata_summary: string;
-          };
-          assignee?: string;
-          plain_summary: string;
-          technical_details: string;
-          priority: string;
-        };
+        const labels = await listRepoLabels(octokit, owner, repo);
+        const approvedDraft = getApprovedDraft(sub.metadata);
         let issueOutput: FormattedIssue;
-        try {
-          issueOutput = await b.FormatAsGitHubIssue(
-            issueInput,
-            classification,
-            enrichment,
-            fixSuggestion,
-          ) as unknown as FormattedIssue;
-        } catch (fmtErr) {
-          if (fmtErr instanceof BamlValidationError) {
-            console.warn("[process] FormatAsGitHubIssue failed, retrying with ClaudeSonnet:", (fmtErr as Error).message);
-            send({ type: "progress", message: "Retrying format with fallback model…" });
+
+        if (approvedDraft) {
+          // The user reviewed, edited and submitted this text: file it as it is.
+          issueOutput = buildIssueFromDraft({
+            draft: approvedDraft,
+            metadata: bamlMetadata,
+            routingTarget,
+            targetRepo,
+            componentHint,
+            navigationSummary: summarizeNavigation(navigationBreadcrumb),
+            attachments: attachmentUrls ?? [],
+            consoleErrorCount: consoleErrors?.length ?? 0,
+            consoleWarningCount: consoleWarnings?.length ?? 0,
+          });
+        } else {
+          // Legacy scripted submissions have no approved draft: derive the issue with the LLM pipeline.
+          const { data: issues } = await octokit.issues.listForRepo({ owner, repo, state: "open", per_page: 20 });
+
+          const repoContext = {
+            labels: labels.map((l) => ({ name: l.name, description: l.description ?? undefined, color: l.color })),
+            recentIssues: issues.map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url })),
+          };
+
+          send({ type: "progress", message: "Classifying issue…" });
+
+          let issueInput = {
+            transcript: sanitizeTranscript(sub.transcript as ConversationTurn[]),
+            metadata: bamlMetadata,
+            repo_context: repoContext,
+            tier: sub.tier,
+            console_errors: consoleErrors ?? undefined,
+            console_warnings: consoleWarnings ?? undefined,
+            // Map ts → timestamp to match BAML NavigationEntry schema
+            navigation_breadcrumb: navigationBreadcrumb
+              ? navigationBreadcrumb.map(e => ({ url: e.url, title: e.title, timestamp: e.ts }))
+              : undefined,
+            component_hint: componentHint ?? undefined,
+            attachment_urls: attachmentUrls ?? undefined,
+          };
+
+          const classification = await b.ClassifyIssue(issueInput);
+
+          send({ type: "progress", message: "Enriching with context…" });
+          const enrichment = await b.EnrichWithRepoContext(issueInput, classification);
+
+          // For team tier: fetch relevant file contents and run fix analysis
+          let fixSuggestion: { relevant_functions: string[]; root_cause: string; suggested_approach: string; code_hint?: string | null; confidence: string } | null = null;
+
+          if (sub.tier === "team" && enrichment.relevant_files.length > 0) {
+            send({ type: "progress", message: "Analysing source files…" });
+
+            const FILE_LIMIT = 5;
+            const CONTENT_LIMIT = 8000;
+            const filesToFetch = enrichment.relevant_files.slice(0, FILE_LIMIT);
+            const fileContents: Record<string, string> = {};
+
+            await Promise.allSettled(
+              filesToFetch.map(async (filePath) => {
+                try {
+                  const { data } = await octokit.repos.getContent({ owner, repo, path: filePath });
+                  if ("content" in data && typeof data.content === "string") {
+                    const decoded = Buffer.from(data.content, "base64").toString("utf8");
+                    fileContents[filePath] = decoded.slice(0, CONTENT_LIMIT);
+                  }
+                } catch {
+                  // file not found or not a file — skip silently
+                }
+              })
+            );
+
+            if (Object.keys(fileContents).length > 0) {
+              issueInput = {
+                ...issueInput,
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                repo_context: { ...repoContext, file_contents: fileContents } as any,
+              };
+              fixSuggestion = await b.SuggestFix(issueInput, classification, enrichment);
+            }
+          }
+
+          send({ type: "progress", message: "Formatting issue…" });
+          try {
             issueOutput = await b.FormatAsGitHubIssue(
               issueInput,
               classification,
               enrichment,
               fixSuggestion,
-              { client: "ClaudeSonnet" },
-            ) as unknown as FormattedIssue;
-          } else {
-            throw fmtErr;
+            );
+          } catch (fmtErr) {
+            if (fmtErr instanceof BamlValidationError) {
+              console.warn("[process] FormatAsGitHubIssue failed, retrying with ClaudeSonnet:", (fmtErr as Error).message);
+              send({ type: "progress", message: "Retrying format with fallback model…" });
+              issueOutput = await b.FormatAsGitHubIssue(
+                issueInput,
+                classification,
+                enrichment,
+                fixSuggestion,
+                { client: "ClaudeSonnet" },
+              );
+            } else {
+              throw fmtErr;
+            }
           }
         }
 
@@ -449,6 +479,7 @@ export async function POST(
         });
         const issueLabels = buildIssueLabels({
           formatterLabels: issueOutput.labels,
+          repoLabels: labels.map((l) => l.name),
           routingTarget,
           handoffStatus,
         });
@@ -461,7 +492,6 @@ export async function POST(
           screenshotKinds,
           plainSummary: issueOutput.plain_summary,
           pipelineHint: issueOutput.pipeline_handoff.pipeline_hint,
-          formatterMarkers: issueOutput.issue_markers,
         });
         const pipelineHandoff: PanelPipelineHandoff = {
           status: handoffStatus,

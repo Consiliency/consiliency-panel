@@ -13,6 +13,8 @@ import {
   persistKnownFacts,
   toBamlFacts,
 } from "@/lib/known-facts";
+import { sanitizePageUrl } from "@/lib/page-url";
+import { OPEN_STATUSES, withDraft } from "@/lib/submission-draft";
 import { buildAppContext, checkTopic, scrubSecrets } from "@/lib/agent-guardrails";
 import type {
   ConversationTurn,
@@ -28,6 +30,8 @@ export async function OPTIONS(req: Request) { return corsPreflight(req); }
 
 const MAX_TURN_CONTENT = 4000;
 const MAX_TRANSCRIPT_TURNS = 40;
+/** From this many user messages on, the turn is always a draft: no more questions. */
+const DRAFT_AFTER_USER_MESSAGES = 3;
 
 function sanitize(text: string): string {
   return scrubSecrets(
@@ -101,6 +105,18 @@ function toToolCall(out: {
         reason: "agent returned unknown tool call type",
       };
   }
+}
+
+/** The answer when a write to the submission did not take a row. */
+function notSaved(error: unknown, req: Request): Response {
+  if (error) {
+    console.error("[next-turn] submission update failed:", error);
+    return withCors(Response.json({ error: "Failed to save the conversation" }, { status: 500 }), req);
+  }
+  return withCors(
+    Response.json({ error: "This submission can no longer be changed" }, { status: 409 }),
+    req,
+  );
 }
 
 export async function POST(req: Request): Promise<Response> {
@@ -181,7 +197,7 @@ export async function POST(req: Request): Promise<Response> {
     submissionId = created.id as string;
   } else {
     // Append the latest transcript + refresh selected model
-    await supabase
+    const { data: open, error } = await supabase
       .from("panel_submissions")
       .update({
         transcript: sanitizeTurns(body.transcript ?? []),
@@ -193,7 +209,11 @@ export async function POST(req: Request): Promise<Response> {
           : DEFAULT_MODEL_ID,
       })
       .eq("id", submissionId)
-      .eq("product_key", key.productKey);
+      .eq("product_key", key.productKey)
+      .in("status", OPEN_STATUSES)
+      .select("id")
+      .maybeSingle();
+    if (error || !open) return notSaved(error, req);
   }
 
   // Load prior known facts, update with the latest user text
@@ -215,36 +235,52 @@ export async function POST(req: Request): Promise<Response> {
   const selectedModelId = betaEnabled ? body.selectedModelId ?? DEFAULT_MODEL_ID : DEFAULT_MODEL_ID;
   const clientName = resolveBamlClient(selectedModelId);
 
-  const bamlMetadata = body.metadata;
+  // The model may quote the page URL in a draft, so it gets one without query, fragment or credentials.
+  const bamlMetadata = { ...body.metadata, url: sanitizePageUrl(body.metadata?.url) };
 
   const turns = sanitizeTurns(body.transcript ?? []);
 
-  // Backstop: if the model has failed to draft after 3+ user messages, force a
-  // more capable model that reliably follows structured output instructions.
-  const userMessageCount = turns.filter(t => t.role === "user").length;
-  const effectiveClient = userMessageCount >= 3 ? "ClaudeHaiku" : clientName;
-  if (effectiveClient !== clientName) {
-    console.warn(`[next-turn] Backstop: upgrading from ${clientName} to ${effectiveClient} after ${userMessageCount} user turns`);
-  }
+  const bamlTurns = turns.map((t) => ({
+    role: t.role,
+    content: t.content,
+    timestamp: t.timestamp,
+  }));
 
   let toolCall: ToolCall;
   try {
-    const out = await b.NextTurn(
-      toBamlFacts(updatedFacts),
-      turns.map((t) => ({
-        role: t.role,
-        content: t.content,
-        timestamp: t.timestamp,
-      })),
-      bamlMetadata,
-      appContext,
-      body.screenshotUrl ?? null,
-      updatedFacts.kind ?? null,
-      { client: effectiveClient },
-    );
-    toolCall = toToolCall(out as unknown as Parameters<typeof toToolCall>[0]);
+    if (userTurnCount >= DRAFT_AFTER_USER_MESSAGES) {
+      // DraftIssue can return nothing but a draft, so the limit does not depend on the model.
+      const { data: row } = await supabase
+        .from("panel_submissions")
+        .select("metadata")
+        .eq("id", submissionId)
+        .eq("product_key", key.productKey)
+        .single();
+      const priorDraft = (row?.metadata as { draft?: IssueDraft } | null)?.draft ?? null;
+      const draft = await b.DraftIssue(
+        toBamlFacts(updatedFacts),
+        bamlTurns,
+        bamlMetadata,
+        appContext,
+        body.screenshotUrl ?? null,
+        priorDraft,
+        { client: clientName },
+      );
+      toolCall = toToolCall({ type: priorDraft ? "revise_draft" : "draft_issue", draft });
+    } else {
+      const out = await b.NextTurn(
+        toBamlFacts(updatedFacts),
+        bamlTurns,
+        bamlMetadata,
+        appContext,
+        body.screenshotUrl ?? null,
+        updatedFacts.kind ?? null,
+        { client: clientName },
+      );
+      toolCall = toToolCall(out as unknown as Parameters<typeof toToolCall>[0]);
+    }
   } catch (err) {
-    console.error("[next-turn] NextTurn call failed:", err);
+    console.error("[next-turn] agent call failed:", err);
     return withCors(
       Response.json({ error: "Agent call failed" }, { status: 502 }),
       req,
@@ -257,15 +293,22 @@ export async function POST(req: Request): Promise<Response> {
       .from("panel_submissions")
       .select("metadata")
       .eq("id", submissionId)
+      .eq("product_key", key.productKey)
       .single();
-    const meta = ((row?.metadata as Record<string, unknown>) ?? {}) as Record<string, unknown>;
-    await supabase
+    // The status is part of the write: the user may have submitted while the agent was thinking, and
+    // what they approved must not be replaced.
+    const { data: saved, error } = await supabase
       .from("panel_submissions")
       .update({
-        metadata: { ...meta, draft: toolCall.draft },
+        metadata: withDraft(row?.metadata, toolCall.draft),
         kind: toolCall.draft.kind,
       })
-      .eq("id", submissionId);
+      .eq("id", submissionId)
+      .eq("product_key", key.productKey)
+      .in("status", OPEN_STATUSES)
+      .select("id")
+      .maybeSingle();
+    if (error || !saved) return notSaved(error, req);
   }
 
   const res: NextTurnResponse = {
